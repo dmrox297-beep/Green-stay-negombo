@@ -368,6 +368,7 @@ const [attendance, setAttendance] = useState(() => load('gs_attendance_v1', []))
 const [leaves, setLeaves] = useState(() => load('gs_leaves_v1', []));
 const [changeRequests, setChangeRequests] = useState(() => load('gs_change_requests_v1', []));
 const [banquets, setBanquets] = useState(() => load('gs_banquets_v1', []));
+const [cleaning, setCleaning] = useState(() => load('gs_cleaning_v1', []));
 const roomKeys = Object.keys(roomConfig);
 const defaultRoomKey = roomKeys[0] || 'Double';
 const [newRoomName, setNewRoomName] = useState('');
@@ -396,6 +397,7 @@ useEffect(() => { localStorage.setItem('gs_attendance_v1', JSON.stringify(attend
 useEffect(() => { localStorage.setItem('gs_leaves_v1', JSON.stringify(leaves)); }, [leaves]);
 useEffect(() => { localStorage.setItem('gs_change_requests_v1', JSON.stringify(changeRequests)); }, [changeRequests]);
 useEffect(() => { localStorage.setItem('gs_banquets_v1', JSON.stringify(banquets)); }, [banquets]);
+useEffect(() => { localStorage.setItem('gs_cleaning_v1', JSON.stringify(cleaning)); }, [cleaning]);
 const write = useCallback(async (path, data) => {
 if (!BASE) return true;
 verRef.current++;
@@ -421,9 +423,10 @@ const at = toArray(data?.attendance, 'attendance');
 const lv = toArray(data?.leaves, 'leaves');
 const cr = toArray(data?.changeRequests, 'changeRequests');
 const bq = toArray(data?.banquets, 'banquets');
+const cl = toArray(data?.cleaning, 'cleaning');
 const remoteBookings = b.list.map(x => ({ ...x, source: normalizeSource(x.source) }));
 const remoteRooms = normalizeConfig(data?.roomConfig && typeof data.roomConfig === 'object' ? data.roomConfig : DEFAULT_ROOM_CONFIG);
-const fixes = [...b.fixes, ...e.fixes, ...r.fixes, ...st.fixes, ...at.fixes, ...lv.fixes, ...cr.fixes, ...bq.fixes];
+const fixes = [...b.fixes, ...e.fixes, ...r.fixes, ...st.fixes, ...at.fixes, ...lv.fixes, ...cr.fixes, ...bq.fixes, ...cl.fixes];
 if (fixes.length) { verRef.current++; fixes.forEach(op => queue.push(op)); saveQ(); flush(); }
 const same = (a, c) => JSON.stringify(a) === JSON.stringify(c);
 setBookings(p => same(p, remoteBookings) ? p : remoteBookings);
@@ -434,6 +437,7 @@ setAttendance(p => same(p, at.list) ? p : at.list);
 setLeaves(p => same(p, lv.list) ? p : lv.list);
 setChangeRequests(p => same(p, cr.list) ? p : cr.list);
 setBanquets(p => same(p, bq.list) ? p : bq.list);
+setCleaning(p => same(p, cl.list) ? p : cl.list);
 setRoomConfig(p => same(p, remoteRooms) ? p : remoteRooms);
 setSync('Live');
 return { remoteBookings, remoteExpenses: e.list, remoteRequests: r.list, remoteChange: cr.list, remoteBanquets: bq.list };
@@ -860,15 +864,58 @@ const availability = Object.entries(roomConfig).map(([key, info]) => ({
 key, label: info.label, soft: info.soft,
 available: Math.max(0, (Number(info.total) || 0) - peak(selBookings, key, dayRange(selDate)))
 }));
+const slotOf = (b) => b.type === 'Day Out' ? 'day' : b.type === 'Night Out' ? 'night' : 'std';
+const SLOT_LABEL = { day: 'Day Out', night: 'Night Out', std: 'Standard / Custom' };
+const cleanRows = (() => {
+const rows = [];
+bookings.filter(b => shownOnDate(b, attDate)).forEach(b => {
+getRooms(b).forEach(r => {
+const nums = (r.roomNumbers || []).map(String);
+const qty = Math.max(1, Number(r.qty) || 1);
+const list = nums.length ? nums : Array.from({ length: qty }, (_, k) => `${r.roomType} #${k + 1}`);
+list.forEach(n => rows.push({ id: `c_${attDate}_${b.id}_${String(n).replace(/[^A-Za-z0-9_-]/g, '')}`, room: n, noNum: !nums.length, type: r.roomType, guest: b.guest, slot: slotOf(b) }));
+});
+});
+return rows.sort((a, b) => String(a.room).localeCompare(String(b.room), undefined, { numeric: true }));
+})();
+const presentCleaners = [...dailyStaff.filter(x => { const r = recFor(x); return r && isPresent(r); }),
+...residentStaff.filter(x => !leaves.some(l => String(l.staffId) === String(x.id) && overlaps(leaveRange(l), dayRange(attDate))))];
+const cleanRec = (id) => cleaning.find(c => c.id === id);
+const setCleaner = async (row, staffId) => {
+if (!isAdmin) return;
+if (!staffId) { setCleaning(p => p.filter(c => c.id !== row.id)); await write(`cleaning/${row.id}`, null); return; }
+const st = staff.find(x => String(x.id) === String(staffId));
+if (!st) return;
+const rec = { id: row.id, date: attDate, room: String(row.room), roomType: row.type, slot: row.slot, guest: row.guest, staffId: st.id, staffName: st.name, createdAt: nowMs() };
+setCleaning(p => [rec, ...p.filter(c => c.id !== rec.id)]);
+await write(`cleaning/${rec.id}`, rec);
+};
+const cleanSummary = (() => {
+const m = {};
+cleanRows.forEach(r => { const c = cleanRec(r.id); if (c) { const k = c.staffName; m[k] = m[k] || { day: 0, night: 0, std: 0 }; m[k][r.slot]++; } });
+return Object.entries(m);
+})();
 const computePkgAvail = (iso) => [['Day Out', 'Day Out', 'bg-emerald-50 text-emerald-800 border-emerald-200'], ['Night Out', 'Night Out', 'bg-indigo-50 text-indigo-800 border-indigo-200'], ['1 Night Standard', 'Standard', 'bg-amber-50 text-amber-800 border-amber-200']].map(([id, label, soft]) => {
 const [ft, tt, nx] = PKG_TIMES[id];
 const win = [ts(iso, ft), ts(iso, tt, nx)];
-const perType = Object.entries(roomConfig).map(([key, info]) => ({ key, label: info.label, left: Math.max(0, (Number(info.total) || 0) - peak(bookings, key, win)) }));
+const perType = Object.entries(roomConfig).map(([key, info]) => {
+const ov = bookings.filter(b => overlaps(getInterval(b), win));
+const used = new Set(); let unassigned = 0;
+ov.forEach(b => getRooms(b).filter(r => r.roomType === key).forEach(r => { const n = (r.roomNumbers || []).map(String); n.forEach(x => used.add(x)); unassigned += Math.max(0, (Number(r.qty) || 1) - n.length); }));
+const free = (info.rooms || []).map(String).filter(n => !used.has(n));
+return { key, label: info.label, left: Math.max(0, (Number(info.total) || 0) - peak(bookings, key, win)), free, unassigned };
+});
 return { id, label, soft, total: perType.reduce((s, x) => s + x.left, 0), perType };
 });
 const pkgAvailability = computePkgAvail(selDate);
 const todayPkgAvail = computePkgAvail(today);
 const monthlyBookings = useMemo(() => bookings.filter(b => b.date && b.date.startsWith(bookingMonth)).sort((a, b) => a.date.localeCompare(b.date)), [bookings, bookingMonth]);
+const NIRMAL = 'Nirmal booking sites';
+const nightsOf = (b) => {
+if (b.type === 'Custom Time') { const d1 = b.customCheckInDate || b.date, d2 = b.customCheckOutDate || d1; return Math.max(0, Math.round((ts(d2, '00:00') - ts(d1, '00:00')) / 1440)); }
+return b.type === 'Day Out' ? 0 : 1;
+};
+const roomNights = (b) => getBookingRoomCount(b) * nightsOf(b);
 const sum = (l, f) => l.reduce((s, b) => s + (Number(f(b)) || 0), 0);
 const stats = useMemo(() => {
 const arr = monthlyBookings.filter(b => b.status === 'arrived'), not = monthlyBookings.filter(b => b.status === 'not_arrived');
@@ -880,6 +927,8 @@ total: sum(l, b => b.price), adv: sum(l, b => b.advance),
 arr: sum(l.filter(b => b.status === 'arrived'), b => b.price), not: sum(l.filter(b => b.status === 'not_arrived'), b => b.price)
 };
 });
+bySource[NIRMAL].nights = sum(monthlyBookings.filter(b => normalizeSource(b.source) === NIRMAL), roomNights);
+bySource[NIRMAL].nightsArr = sum(monthlyBookings.filter(b => normalizeSource(b.source) === NIRMAL && b.status === 'arrived'), roomNights);
 return { ac: arr.length, at: sum(arr, b => b.price), nc: not.length, nt: sum(not, b => b.price), all: sum(monthlyBookings, b => b.price), adv: sum(monthlyBookings, b => b.advance), bySource };
 }, [monthlyBookings]);
 const monthlyExpenses = useMemo(() => expenses.filter(x => x.date && x.date.startsWith(expenseMonth)).sort((a, b) => b.date.localeCompare(a.date)), [expenses, expenseMonth]);
@@ -894,7 +943,7 @@ const exportBookings = () => downloadCSV(`bookings-${bookingMonth}.csv`, [
 ...monthlyBookings.map(b => [b.date, b.guest, formatBookingRoomsText(b), renderPackageText(b), normalizeSource(b.source), b.price, b.advance || 0, Math.max(0, (b.price || 0) - (b.advance || 0)), b.status, b.notes])
 ]);
 const exportExpenses = () => downloadCSV(`expenses-${expenseMonth}.csv`, [['Date', 'Title', 'Amount'], ...monthlyExpenses.map(x => [x.date, x.title, x.amount])]);
-const fullBackup = () => downloadJSON(`green-stay-backup-${today}.json`, { bookings, expenses, deleteRequests, roomConfig, staff, attendance, leaves, changeRequests, banquets });
+const fullBackup = () => downloadJSON(`green-stay-backup-${today}.json`, { bookings, expenses, deleteRequests, roomConfig, staff, attendance, leaves, changeRequests, banquets, cleaning });
 const renderBookingCard = (b) => {
 const decided = b.status === 'arrived' || b.status === 'not_arrived';
 const adv = Number(b.advance) || 0, price = Number(b.price) || 0;
@@ -909,7 +958,7 @@ return (
 <div>
 <p className="text-sm font-bold text-slate-800">{b.guest}</p>
 <p className="text-xs text-slate-500">{b.date} • {formatBookingRoomsText(b)} • {renderPackageText(b)}</p>
-<p className="text-xs text-slate-600 mt-0.5">කාණ්ඩය: <span className="font-semibold">{normalizeSource(b.source)}</span></p>
+<p className="text-xs text-slate-600 mt-0.5">කාණ්ඩය: <span className="font-semibold">{normalizeSource(b.source)}</span>{normalizeSource(b.source) === NIRMAL && <span className="ml-2 text-sky-700 font-bold">Nights: {roomNights(b)}</span>}</p>
 {adv > 0 && <p className="text-xs text-sky-700 mt-0.5">Advance: <span className="font-bold">Rs. {adv.toLocaleString()}</span> • ඉතිරි: <span className="font-semibold">Rs. {Math.max(0, price - adv).toLocaleString()}</span></p>}
 {b.notes && <p className="text-xs text-slate-600 mt-1 bg-slate-50 px-2 py-1 rounded">සටහන: {b.notes}</p>}
 {hasReq && <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded mt-1 inline-block font-semibold">Delete Request Pending</p>}
@@ -1009,7 +1058,7 @@ return (
 {todayPkgAvail.map(p => (
 <div key={p.id} className={`p-2.5 rounded-lg border text-xs ${p.total > 0 ? p.soft : 'bg-rose-50 text-rose-700 border-rose-200'}`}>
 <div className="flex justify-between items-center mb-1.5"><span className="font-bold text-sm">{p.label}</span><span className="font-bold text-sm">{p.total > 0 ? `${p.total} ඉතිරි` : 'නැත'}</span></div>
-<div className="grid grid-cols-2 gap-1">{p.perType.map(t => <div key={t.key} className="flex justify-between bg-white/70 rounded px-2 py-1"><span>{t.label}</span><b>{t.left}</b></div>)}</div>
+<div className="space-y-1">{p.perType.map(t => <div key={t.key} className="flex gap-2 bg-white/70 rounded px-2 py-1"><span className="w-24 shrink-0 font-semibold">{t.label}</span><span className="flex-1">{t.left === 0 ? <b>නැත</b> : t.unassigned > 0 ? <span><b>{t.left} ඉතිරි</b> <span className="opacity-70 text-[10px]">(Room අංක තවම නොදමා)</span></span> : <b>{t.free.join(' / ') || t.left}</b>}</span></div>)}</div>
 </div>
 ))}
 </div>
@@ -1070,11 +1119,14 @@ return (
 {pkgAvailability.map(p => (
 <div key={p.id} className={`p-2.5 rounded-lg border text-xs ${p.total > 0 ? p.soft : 'bg-rose-50 text-rose-700 border-rose-200'}`}>
 <div className="flex justify-between items-center"><span className="font-bold">{p.label}</span><span className="font-bold">{p.total > 0 ? `${p.total} ඉතිරි` : 'නැත'}</span></div>
-<div className="flex flex-wrap gap-x-3 gap-y-0.5 mt-1 text-[11px] opacity-80">{p.perType.map(t => <span key={t.key}>{t.label}: <b>{t.left}</b></span>)}</div>
+<div className="mt-1.5 space-y-1 text-[11px]">{p.perType.map(t => (
+<div key={t.key} className="flex gap-2"><span className="font-semibold w-24 shrink-0">{t.label}</span>
+<span className="flex-1">{t.left === 0 ? <b>නැත</b> : t.unassigned > 0 ? <span><b>{t.left} ඉතිරි</b> <span className="opacity-70">(Room අංක තවම නොදමා)</span></span> : <b>{t.free.join(' / ') || t.left}</b>}</span></div>
+))}</div>
 </div>
 ))}
 </div>
-<p className="text-[10px] text-slate-400 mt-2">එක් එක් Package එකේ වෙලාව තුළ Booking අනුව ගණනය කර ඇත.</p>
+<p className="text-[10px] text-slate-400 mt-2">Room අංක දමා ඇති Bookings අනුව ඉතිරි අංක පෙන්වයි. අංක දමා නැති Booking තිබේ නම් ගණන පමණක් පෙන්වයි. එක් එක් Package එකේ වෙලාව තුළ Booking අනුව ගණනය කර ඇත.</p>
 </div>
 <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5">
 <h3 className="text-sm font-bold mb-3">{selDate} Bookings ({selBookings.length})</h3>
@@ -1107,6 +1159,7 @@ return (
 <div key={src} className="bg-white p-2.5 rounded-lg border border-slate-200 text-xs space-y-1">
 <div className="flex justify-between"><span className="font-bold">{src}</span><span><b>Rs. {s.total.toLocaleString()}</b> • <b className="text-sky-700">Adv: {s.adv.toLocaleString()}</b></span></div>
 <div className="flex gap-3 text-[11px]"><span className="font-semibold text-emerald-700">පැමිණි: Rs. {s.arr.toLocaleString()}</span><span className="font-semibold text-rose-700">නොපැමිණි: Rs. {s.not.toLocaleString()}</span></div>
+{src === NIRMAL && <div className="flex justify-between bg-sky-50 border border-sky-200 rounded px-2 py-1 text-[11px]"><span className="font-bold text-sky-900">මුළු Nights: {s.nights}</span><span className="font-bold text-emerald-700">පැමිණි Nights: {s.nightsArr}</span></div>}
 </div>); })}
 </div>
 <h3 className="text-xs font-bold text-slate-500 uppercase">{formatMonthLabel(bookingMonth)} Bookings</h3>
@@ -1185,6 +1238,23 @@ return (
 )}
 {rec && recActions('attendance', rec, `${st.name} • ${attDate} • ${isPresent(rec) ? `In ${rec.inTime || '--'} / Out ${rec.outTime || '--'}` : 'නොපැමිණි'}`)}
 </div>); })}
+</div>
+<div className={card + ' space-y-2'}>
+<h2 className="text-sm font-bold border-b pb-2">🧹 Room Cleaning <span className="text-xs font-normal text-slate-500">({attDate})</span></h2>
+{cleanRows.length === 0 ? <p className="text-xs text-slate-500 text-center py-3">මෙම දිනයට Room Bookings නැහැ.</p> : (
+<div className="space-y-1.5">
+{cleanRows.map(r => { const c = cleanRec(r.id); return (
+<div key={r.id} className={`flex items-center gap-2 border rounded-lg p-2 ${c ? 'bg-emerald-50 border-emerald-200' : 'bg-white border-slate-200'}`}>
+<div className="w-28 shrink-0"><p className="text-sm font-bold">{r.noNum ? r.type : r.room}</p><p className="text-[10px] text-slate-500 leading-tight">{r.noNum ? 'අංක නැත' : r.type} • {SLOT_LABEL[r.slot]}</p></div>
+<select value={c ? c.staffId : ''} onChange={e => setCleaner(r, e.target.value)} className={inp + ' !p-1.5 flex-1 min-w-0'}>
+<option value="">— Clean කළ කෙනා —</option>
+{presentCleaners.map(st => <option key={st.id} value={st.id}>{st.name}</option>)}
+{c && !presentCleaners.some(st => String(st.id) === String(c.staffId)) && <option value={c.staffId}>{c.staffName}</option>}
+</select>
+</div>); })}
+</div>)}
+{presentCleaners.length === 0 && <p className="text-[11px] text-amber-700 bg-amber-50 rounded px-2 py-1">මෙම දිනයට පැමිණි Staff කිසිවෙක් Attendance එකේ සටහන් කර නැහැ.</p>}
+{cleanSummary.length > 0 && <div className="bg-slate-50 rounded-lg p-2 space-y-0.5"><p className="text-[11px] font-bold text-slate-600">සාරාංශය</p>{cleanSummary.map(([n, v]) => <p key={n} className="text-xs"><b>{n}</b>: Day {v.day} • Night {v.night} • Std {v.std}</p>)}</div>}
 </div>
 <div className={card + ' space-y-2'}>
 <h2 className="text-sm font-bold border-b pb-2">නැවතී වැඩ කරන Staff</h2>
