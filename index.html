@@ -28,7 +28,7 @@ Family: { label: 'Family Room', total: 1, rooms: ['203'], color: 'bg-rose-700', 
 const normalizeConfig = (cfg) => {
 const out = {};
 Object.entries(cfg || {}).forEach(([k, v]) => {
-if (/banquet/i.test(k) || /banquet/i.test(String(v && v.label))) return; // Banquet room වර්ගය ඉවත් කර ඇත
+if (/banquet/i.test(k) || /banquet/i.test(String(v && v.label))) return;
 const rooms = Array.isArray(v.rooms) && v.rooms.length ? v.rooms.map(String)
 : (Number(v.total) === 0 ? [] : (DEFAULT_ROOM_CONFIG[k]?.rooms || Array.from({ length: Number(v.total) || 0 }, (_, i) => String(i + 1))));
 out[k] = { ...v, rooms, total: rooms.length };
@@ -37,6 +37,7 @@ return out;
 };
 const EXPENSE_PRESETS = ['Cabana / rooms වියදම්', 'Pool වියදම්', 'නඩත්තු වියදම්', 'කරන්ට් බිල්', 'වතුර බිල්', 'Kitchen'];
 const PARTY_TYPES = ['Wedding & Engagement', 'Birthday Party', 'Get Together', 'Anniversary', 'Office'];
+const APARTMENTS = ['Santorini', 'Grand City'];
 const EXTRA_STYLES = [
 { color: 'bg-cyan-700', soft: 'bg-cyan-50 text-cyan-800 border-cyan-200' },
 { color: 'bg-indigo-700', soft: 'bg-indigo-50 text-indigo-800 border-indigo-200' },
@@ -57,7 +58,7 @@ const normalizeSource = (s) => {
 if (!s) return 'වෙනත්';
 if (s === 'Nirmal booking.com') return 'Nirmal booking sites';
 if (s === 'Other') return 'වෙනත්';
-return SOURCE_OPTIONS.includes(s) ? s : 'වෙනත්'; // තවදුරටත් "Maple Leaf" වලට හරවන්නේ නැහැ
+return SOURCE_OPTIONS.includes(s) ? s : 'වෙනත්';
 };
 const pad = (n) => String(n).padStart(2, '0');
 const todayISO = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
@@ -97,6 +98,23 @@ let en = ts(b.date, b.toTime || '23:59');
 if (en <= st) en = ts(b.date, b.toTime || '23:59', 1);
 return [st, en];
 };
+const aptInterval = (a) => {
+const d1 = a.checkInDate || todayISO();
+const d2 = a.checkOutDate && a.checkOutDate >= d1 ? a.checkOutDate : d1;
+const s = ts(d1, a.checkInTime || '14:00');
+let e = ts(d2, a.checkOutTime || '11:00');
+if (e <= s) e = s + 60;
+return [s, e];
+};
+function findAptConflict(cand, ignoreId, list) {
+const iv = aptInterval(cand);
+const c = list.find(b => String(b.id) !== String(ignoreId) && b.apt === cand.apt && b.status !== 'not_arrived' && overlaps(aptInterval(b), iv));
+return c ? `${cand.apt} එම වෙලාවට දැනටමත් "${c.guest}" (${c.checkInDate} → ${c.checkOutDate}) සඳහා Book වී ඇත.` : null;
+}
+const LOCK_MS = 48 * 3600 * 1000;
+const statusLockedFor = (rec, isOwner, now) => !isOwner && !!rec.statusAt && (rec.status === 'arrived' || rec.status === 'not_arrived') && now - rec.statusAt > LOCK_MS;
+const allRooms = (cfg) => Object.entries(cfg || {}).flatMap(([k, v]) => (v.rooms || []).map(n => ({ key: k, label: v.label || k, no: String(n) })))
+.sort((a, b) => a.no.localeCompare(b.no, undefined, { numeric: true }));
 const emptyBanquet = () => ({ name: '', partyType: PARTY_TYPES[0], guests: '', total: '', advance: '', phone: '', address: '', date: todayISO(), fromTime: '', toTime: '', note: '' });
 const chipCls = (on) => `px-2.5 py-1.5 rounded-lg text-xs font-semibold border ${on ? 'bg-rose-600 text-white border-rose-600' : 'bg-white text-slate-700 border-slate-300'}`;
 const getRooms = (b) => Array.isArray(b.roomSelections) && b.roomSelections.length > 0
@@ -112,7 +130,7 @@ return Math.max(0, ...pts.map(t => items.filter(x => x.iv[0] <= t && t < x.iv[1]
 }
 function findConflict(cand, ignoreId, list, cfg) {
 const iv = getInterval(cand);
-const others = list.filter(b => String(b.id) !== String(ignoreId));
+const others = list.filter(b => String(b.id) !== String(ignoreId) && b.status !== 'not_arrived');
 const req = {};
 getRooms(cand).forEach(i => { req[i.roomType] = (req[i.roomType] || 0) + Math.max(1, Number(i.qty) || 1); });
 for (const [k, q] of Object.entries(req)) {
@@ -157,9 +175,30 @@ const a = document.createElement('a');
 a.href = URL.createObjectURL(new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' }));
 a.download = name; a.click();
 }
+const SNAP_KEY = 'gs_snaps_v1';
+const readSnaps = () => { try { return JSON.parse(localStorage.getItem(SNAP_KEY) || '[]'); } catch (e) { return []; } };
+const countAll = (d) => ['bookings', 'expenses', 'apartments', 'banquets'].reduce((s, k) => s + ((d && d[k]) || []).length, 0);
+const suspiciousDrop = (localN, remoteN) => localN >= 8 && remoteN < localN * 0.5;
+function saveSnapshot(data) {
+try {
+const day = todayISO();
+const snaps = readSnaps();
+if (snaps[0] && snaps[0].day === day) return;
+const n = countAll(data);
+const prev = snaps.find(s => !s.low);
+snaps.unshift({ day, at: Date.now(), n, low: !!prev && n < prev.n * 0.5, data });
+while (snaps.length > 7) {
+const i = [...snaps].reverse().findIndex(s => s.low);
+snaps.splice(i >= 0 ? snaps.length - 1 - i : snaps.length - 1, 1);
+}
+localStorage.setItem(SNAP_KEY, JSON.stringify(snaps));
+} catch (e) {}
+}
 const BASE = (FIREBASE_DB_URL || '').trim().replace(/\/+$/, '');
 const fbUrl = (p) => `${BASE}/greenStayNegombo${p ? '/' + p : ''}.json`;
 let queue = (() => { try { return JSON.parse(localStorage.getItem('gs_pending_v1') || '[]'); } catch (e) { return []; } })();
+let lastReject = null;
+const takeReject = () => { const x = lastReject; lastReject = null; return x; };
 const saveQ = () => localStorage.setItem('gs_pending_v1', JSON.stringify(queue));
 async function flush() {
 while (queue.length) {
@@ -167,7 +206,8 @@ const op = queue[0];
 try {
 const r = await fetch(fbUrl(op.path), op.del ? { method: 'DELETE' } : { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(op.data) });
 if (!r.ok && r.status >= 500) return false;
-queue.shift(); saveQ(); // 4xx (Rules වැරදි වගේ) නම් නැවත නැවත උත්සාහ නොකර අත්හරිනවා
+if (!r.ok) lastReject = { path: op.path, status: r.status };
+queue.shift(); saveQ();
 } catch (e) { return false; }
 }
 return true;
@@ -203,6 +243,21 @@ const Modal = ({ children }) => (
 <div className="bg-white w-full max-w-md rounded-2xl p-4 shadow-2xl max-h-[90vh] overflow-y-auto">{children}</div>
 </div>
 );
+const localISO = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+const bqBank = (b) => (b.bankAdv != null && b.bankAdv !== '') ? (Number(b.bankAdv) || 0) : 0;
+const bqCash = (b) => (b.cashAdv != null && b.cashAdv !== '') ? (Number(b.cashAdv) || 0) : (b.bankAdv != null ? 0 : (Number(b.advance) || 0));
+const bqBal = (b) => Math.max(0, (Number(b.total) || 0) - bqBank(b) - bqCash(b));
+const bqAdvDate = (b) => b.advDate || (b.createdAt ? localISO(b.createdAt) : (b.date || ''));
+const normBq = (b) => ({ ...b, bankAdv: bqBank(b), cashAdv: bqCash(b), advDate: bqAdvDate(b) });
+const emptyBq = () => ({ name: '', partyType: PARTY_TYPES[0], guests: '', total: '', bankAdv: '', cashAdv: '', advDate: todayISO(), phone: '', address: '', date: todayISO(), fromTime: '', toTime: '', note: '' });
+const EXP_PRESETS = [...EXPENSE_PRESETS, 'Restaurant'];
+const emptyApt = () => { const d = new Date(); d.setDate(d.getDate() + 1); const tm = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+return { apt: APARTMENTS[0], guest: '', price: '', advance: '', source: 'Nirmal', notes: '', checkInDate: todayISO(), checkInTime: '14:00', checkOutDate: tm, checkOutTime: '11:00' }; };
+const emptyBooking = (roomKey) => ({
+guest: '', price: '', advance: '', source: 'Nirmal', notes: '',
+roomSelections: [{ roomType: roomKey, qty: 1 }], type: 'Day Out',
+customCheckInDate: todayISO(), customCheckInTime: '', customCheckOutDate: todayISO(), customCheckOutTime: '', date: todayISO()
+});
 function BookingForm({ f, set, cfg, bookings = [], ignoreId = null, onSubmit, onCancel, submitLabel }) {
 const keys = Object.keys(cfg);
 const upd = (k, v) => set({ ...f, [k]: v });
@@ -217,7 +272,7 @@ const iv = getInterval(f);
 const takenNumbers = (type) => {
 const t = new Set();
 if (!iv) return t;
-bookings.filter(b => String(b.id) !== String(ignoreId) && overlaps(getInterval(b), iv))
+bookings.filter(b => String(b.id) !== String(ignoreId) && b.status !== 'not_arrived' && overlaps(getInterval(b), iv))
 .forEach(b => getRooms(b).forEach(r => { if (r.roomType === type) (r.roomNumbers || []).forEach(n => t.add(String(n))); }));
 return t;
 };
@@ -289,19 +344,20 @@ className={`px-2.5 py-1 rounded-lg text-xs font-bold border ${on ? 'bg-emerald-7
 );
 }
 function ExpenseForm({ f, set, onSubmit, onCancel, submitLabel }) {
-const preset = EXPENSE_PRESETS.includes(f.title);
+const preset = EXP_PRESETS.includes(f.title);
 const custom = f.custom ?? (!!f.title && !preset);
 return (
 <form onSubmit={onSubmit} className="space-y-3">
 <div><Lbl t="වියදම් වර්ගය" />
 <div className="flex flex-wrap gap-1.5">
-{EXPENSE_PRESETS.map(p => <button key={p} type="button" onClick={() => set({ ...f, title: p, custom: false })} className={chipCls(!custom && f.title === p)}>{p}</button>)}
+{EXP_PRESETS.map(p => <button key={p} type="button" onClick={() => set({ ...f, title: p, custom: false })} className={chipCls(!custom && f.title === p)}>{p}</button>)}
 <button type="button" onClick={() => set({ ...f, title: preset ? '' : f.title, custom: true })} className={chipCls(custom)}>වෙනත් (නම ලියන්න)</button>
 </div></div>
 {custom && <div><Lbl t="වියදමේ නම" /><input type="text" required placeholder="උදා: Lunch" value={f.title} onChange={e => set({ ...f, title: e.target.value, custom: true })} className={inp} /></div>}
 <div className="grid grid-cols-2 gap-3">
 <div><Lbl t="මුදල (Rs.)" /><input type="number" required min="0" value={f.amount} onChange={e => set({ ...f, amount: e.target.value })} className={inp} /></div>
 <div><Lbl t="දිනය" /><input type="date" required value={f.date} onChange={e => set({ ...f, date: e.target.value })} className={inp} /></div>
+<div className="col-span-2"><Lbl t="සටහන් (Notes)" /><textarea rows="2" value={f.note || ''} onChange={e => set({ ...f, note: e.target.value })} className={inp}></textarea></div>
 </div>
 <div className="flex gap-2">
 {onCancel && <button type="button" onClick={onCancel} className="flex-1 py-2.5 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700">Cancel</button>}
@@ -313,6 +369,7 @@ return (
 function BanquetForm({ f, set, onSubmit, onCancel, submitLabel }) {
 const upd = (k, v) => set({ ...f, [k]: v });
 const choice = PARTY_TYPES.includes(f.partyType) ? f.partyType : '__custom';
+const bal = Math.max(0, (Number(f.total) || 0) - (Number(f.bankAdv) || 0) - (Number(f.cashAdv) || 0));
 return (
 <form onSubmit={onSubmit} className="space-y-3">
 <div><Lbl t="නම" /><input type="text" required value={f.name} onChange={e => upd('name', e.target.value)} className={inp} /></div>
@@ -321,11 +378,16 @@ return (
 {PARTY_TYPES.map(p => <option key={p} value={p}>{p}</option>)}<option value="__custom">වෙනත් (custom)</option>
 </select></div>
 {choice === '__custom' && <div><Lbl t="Party type නම" /><input type="text" required value={f.partyType} onChange={e => upd('partyType', e.target.value)} className={inp} /></div>}
-<div className="grid grid-cols-3 gap-2">
+<div className="grid grid-cols-2 gap-2">
 <div><Lbl t="අමුත්තන්" /><input type="number" min="0" value={f.guests} onChange={e => upd('guests', e.target.value)} className={inp} /></div>
-<div><Lbl t="මුළු මුදල" /><input type="number" required min="0" value={f.total} onChange={e => upd('total', e.target.value)} className={inp} /></div>
-<div><Lbl t="Advance" /><input type="number" min="0" value={f.advance} onChange={e => upd('advance', e.target.value)} className={inp} /></div>
+<div><Lbl t="Price (මුළු මුදල)" /><input type="number" required min="0" value={f.total} onChange={e => upd('total', e.target.value)} className={inp} /></div>
 </div>
+<div className="grid grid-cols-2 gap-2">
+<div><Lbl t="Bank Advance" /><input type="number" min="0" value={f.bankAdv ?? ''} onChange={e => upd('bankAdv', e.target.value)} className={inp} /></div>
+<div><Lbl t="Cash Advance" /><input type="number" min="0" value={f.cashAdv ?? ''} onChange={e => upd('cashAdv', e.target.value)} className={inp} /></div>
+</div>
+<div><Lbl t="Advance ලැබුණු දිනය" /><input type="date" value={f.advDate || ''} onChange={e => upd('advDate', e.target.value)} className={inp} /></div>
+<p className="text-xs bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5">ඉතිරි මුදල: <b>Rs. {bal.toLocaleString()}</b></p>
 <div><Lbl t="Phone number" /><input type="tel" value={f.phone} onChange={e => upd('phone', e.target.value)} className={inp} /></div>
 <div><Lbl t="Address" /><textarea rows="2" value={f.address} onChange={e => upd('address', e.target.value)} className={inp}></textarea></div>
 <div className="grid grid-cols-3 gap-2">
@@ -341,11 +403,41 @@ return (
 </form>
 );
 }
-const emptyBooking = (roomKey) => ({
-guest: '', price: '', advance: '', source: 'Nirmal', notes: '',
-roomSelections: [{ roomType: roomKey, qty: 1 }], type: 'Day Out',
-customCheckInDate: todayISO(), customCheckInTime: '', customCheckOutDate: todayISO(), customCheckOutTime: '', date: todayISO()
-});
+function AptForm({ f, set, onSubmit, onCancel, submitLabel }) {
+const upd = (k, v) => set({ ...f, [k]: v });
+return (
+<form onSubmit={onSubmit} className="space-y-3">
+<div><Lbl t="Apartment" />
+<div className="flex gap-2">{APARTMENTS.map(a => <button key={a} type="button" onClick={() => upd('apt', a)} className={`flex-1 py-2 rounded-lg text-sm font-bold border ${f.apt === a ? 'bg-cyan-700 text-white border-cyan-700' : 'bg-white text-slate-700 border-slate-300'}`}>{a}</button>)}</div></div>
+<div><Lbl t="Guest Name" /><input type="text" required placeholder="අමුත්තාගේ නම" value={f.guest} onChange={e => upd('guest', e.target.value)} className={inp} /></div>
+<div className="grid grid-cols-2 gap-3">
+<div><Lbl t="Price (Rs.)" /><input type="number" required min="0" value={f.price} onChange={e => upd('price', e.target.value)} className={inp} /></div>
+<div><Lbl t="Advance (Rs.)" /><input type="number" min="0" value={f.advance || ''} onChange={e => upd('advance', e.target.value)} className={inp} /></div>
+</div>
+<div><Lbl t="කාණ්ඩය (Source)" />
+<select value={normalizeSource(f.source)} onChange={e => upd('source', e.target.value)} className={inp}>
+{SOURCE_OPTIONS.map(s => <option key={s} value={s}>{s}</option>)}
+</select></div>
+<div className="bg-slate-50 p-3 rounded-xl border border-slate-200 space-y-2">
+<p className="text-xs font-bold text-slate-700">Check-in දිනය සහ වේලාව</p>
+<div className="grid grid-cols-2 gap-2">
+<input type="date" required value={f.checkInDate} onChange={e => set({ ...f, checkInDate: e.target.value, checkOutDate: f.checkOutDate < e.target.value ? e.target.value : f.checkOutDate })} className={inp} />
+<input type="time" required value={f.checkInTime} onChange={e => upd('checkInTime', e.target.value)} className={inp} />
+</div>
+<p className="text-xs font-bold text-slate-700">Check-out දිනය සහ වේලාව</p>
+<div className="grid grid-cols-2 gap-2">
+<input type="date" required value={f.checkOutDate} onChange={e => upd('checkOutDate', e.target.value)} className={inp} />
+<input type="time" required value={f.checkOutTime} onChange={e => upd('checkOutTime', e.target.value)} className={inp} />
+</div>
+</div>
+<div><Lbl t="සටහන් (Notes)" /><textarea rows="2" value={f.notes || ''} onChange={e => upd('notes', e.target.value)} className={inp}></textarea></div>
+<div className="flex gap-2">
+{onCancel && <button type="button" onClick={onCancel} className="flex-1 py-2.5 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700">Cancel</button>}
+<button type="submit" className="flex-1 py-2.5 rounded-xl bg-cyan-700 text-white text-sm font-bold">{submitLabel}</button>
+</div>
+</form>
+);
+}
 function App() {
 const [role, setRole] = useState(() => {
 try { const h = localStorage.getItem('gs_login_v2'); return h === OWNER_HASH ? 'owner' : h === ADMIN_HASH ? 'admin' : 'view'; } catch (e) { return 'view'; }
@@ -358,6 +450,8 @@ const [pinError, setPinError] = useState('');
 const failsRef = useRef({ n: 0, until: 0 });
 const [tab, setTab] = useState('dashboard');
 const [sync, setSync] = useState(BASE ? 'Syncing' : 'Local');
+const [rejectMsg, setRejectMsg] = useState('');
+const [held, setHeld] = useState(null);
 const load = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } };
 const [roomConfig, setRoomConfig] = useState(() => normalizeConfig(load('gs_room_config_v1', DEFAULT_ROOM_CONFIG)));
 const [bookings, setBookings] = useState(() => { const l = load('gs_bookings_v4', []); return Array.isArray(l) ? l.map(b => ({ ...b, source: normalizeSource(b.source) })) : []; });
@@ -369,6 +463,11 @@ const [leaves, setLeaves] = useState(() => load('gs_leaves_v1', []));
 const [changeRequests, setChangeRequests] = useState(() => load('gs_change_requests_v1', []));
 const [banquets, setBanquets] = useState(() => load('gs_banquets_v1', []));
 const [cleaning, setCleaning] = useState(() => load('gs_cleaning_v1', []));
+const [apartments, setApartments] = useState(() => load('gs_apartments_v1', []));
+const [otherIncome, setOtherIncome] = useState(() => load('gs_other_income_v1', []));
+const [incomeSources, setIncomeSources] = useState(() => load('gs_income_sources_v1', []));
+const dataRef = useRef({});
+dataRef.current = { bookings, expenses, deleteRequests, roomConfig, staff, attendance, leaves, changeRequests, banquets, cleaning, apartments, otherIncome, incomeSources };
 const roomKeys = Object.keys(roomConfig);
 const defaultRoomKey = roomKeys[0] || 'Double';
 const [newRoomName, setNewRoomName] = useState('');
@@ -384,9 +483,12 @@ const [calMonth, setCalMonth] = useState(() => new Date().getMonth());
 const [selDate, setSelDate] = useState(todayISO());
 const [bookingMonth, setBookingMonth] = useState(currentMonthISO());
 const [expenseMonth, setExpenseMonth] = useState(currentMonthISO());
-const [expForm, setExpForm] = useState({ title: '', amount: '', date: todayISO() });
+const [expForm, setExpForm] = useState({ title: '', amount: '', date: todayISO(), note: '' });
 const verRef = useRef(0);
 const clockRef = useRef({ off: 0, at: 0 });
+const nowMs = () => Date.now() + clockRef.current.off;
+const WINDOW_MS = 12 * 3600 * 1000;
+const statusLocked = (rec) => statusLockedFor(rec, isOwner, nowMs());
 useEffect(() => { localStorage.removeItem('gs_user_role_v1'); }, []);
 useEffect(() => { localStorage.setItem('gs_room_config_v1', JSON.stringify(roomConfig)); }, [roomConfig]);
 useEffect(() => { localStorage.setItem('gs_bookings_v4', JSON.stringify(bookings)); }, [bookings]);
@@ -398,49 +500,69 @@ useEffect(() => { localStorage.setItem('gs_leaves_v1', JSON.stringify(leaves)); 
 useEffect(() => { localStorage.setItem('gs_change_requests_v1', JSON.stringify(changeRequests)); }, [changeRequests]);
 useEffect(() => { localStorage.setItem('gs_banquets_v1', JSON.stringify(banquets)); }, [banquets]);
 useEffect(() => { localStorage.setItem('gs_cleaning_v1', JSON.stringify(cleaning)); }, [cleaning]);
+useEffect(() => { localStorage.setItem('gs_apartments_v1', JSON.stringify(apartments)); }, [apartments]);
+useEffect(() => { localStorage.setItem('gs_other_income_v1', JSON.stringify(otherIncome)); }, [otherIncome]);
+useEffect(() => { localStorage.setItem('gs_income_sources_v1', JSON.stringify(incomeSources)); }, [incomeSources]);
 const write = useCallback(async (path, data) => {
 if (!BASE) return true;
 verRef.current++;
 const ok = await sendOp(data === null ? { path, del: true } : { path, data });
+const rj = takeReject();
+if (rj) {
+const m = `Server එක "${rj.path}" save කළේ නැහැ (error ${rj.status}). Firebase Rules බලන්න. මෙම වෙනස server එකට ගියේ නැහැ!`;
+setRejectMsg(m); setSync('Rejected'); alert(m);
+return true;
+}
 setSync(ok ? 'Live' : `Offline (${queue.length} pending)`);
 return ok;
+}, []);
+const applyRemote = useCallback((P) => {
+const same = (a, c) => JSON.stringify(a) === JSON.stringify(c);
+setBookings(p => same(p, P.bookings) ? p : P.bookings);
+setExpenses(p => same(p, P.expenses) ? p : P.expenses);
+setDeleteRequests(p => same(p, P.deleteRequests) ? p : P.deleteRequests);
+setStaff(p => same(p, P.staff) ? p : P.staff);
+setAttendance(p => same(p, P.attendance) ? p : P.attendance);
+setLeaves(p => same(p, P.leaves) ? p : P.leaves);
+setChangeRequests(p => same(p, P.changeRequests) ? p : P.changeRequests);
+setBanquets(p => same(p, P.banquets) ? p : P.banquets);
+setCleaning(p => same(p, P.cleaning) ? p : P.cleaning);
+setApartments(p => same(p, P.apartments) ? p : P.apartments);
+setOtherIncome(p => same(p, P.otherIncome) ? p : P.otherIncome);
+setIncomeSources(p => same(p, P.incomeSources) ? p : P.incomeSources);
+setRoomConfig(p => same(p, P.roomConfig) ? p : P.roomConfig);
 }, []);
 const pull = useCallback(async () => {
 if (!BASE) { setSync('Local'); return null; }
 const v = verRef.current;
 try {
 if (!(await flush())) { setSync(`Offline (${queue.length} pending)`); return null; }
+const rj0 = takeReject();
+if (rj0) { setRejectMsg(`Server එක "${rj0.path}" save කළේ නැහැ (error ${rj0.status}). Firebase Rules බලන්න.`); setSync('Rejected'); }
 await syncClock(clockRef.current);
 const res = await fetch(fbUrl('') + `?t=${Date.now()}`, { cache: 'no-store' });
 if (!res.ok) throw new Error('net');
 const data = await res.json();
-if (verRef.current !== v || queue.length) return null; // අතරතුර වෙනස්කමක් වුණා නම් පරණ data දාන්නේ නැහැ
-const b = toArray(data?.bookings, 'bookings');
-const e = toArray(data?.expenses, 'expenses');
-const r = toArray(data?.deleteRequests, 'deleteRequests');
-const st = toArray(data?.staff, 'staff');
-const at = toArray(data?.attendance, 'attendance');
-const lv = toArray(data?.leaves, 'leaves');
-const cr = toArray(data?.changeRequests, 'changeRequests');
-const bq = toArray(data?.banquets, 'banquets');
-const cl = toArray(data?.cleaning, 'cleaning');
-const remoteBookings = b.list.map(x => ({ ...x, source: normalizeSource(x.source) }));
-const remoteRooms = normalizeConfig(data?.roomConfig && typeof data.roomConfig === 'object' ? data.roomConfig : DEFAULT_ROOM_CONFIG);
-const fixes = [...b.fixes, ...e.fixes, ...r.fixes, ...st.fixes, ...at.fixes, ...lv.fixes, ...cr.fixes, ...bq.fixes, ...cl.fixes];
+if (verRef.current !== v || queue.length) return null;
+const parts = {};
+['bookings', 'expenses', 'deleteRequests', 'staff', 'attendance', 'leaves', 'changeRequests', 'banquets', 'cleaning', 'apartments', 'otherIncome', 'incomeSources'].forEach(k => { parts[k] = toArray(data?.[k], k); });
+const P = {};
+Object.keys(parts).forEach(k => { P[k] = parts[k].list; });
+P.bookings = P.bookings.map(x => ({ ...x, source: normalizeSource(x.source) }));
+P.roomConfig = normalizeConfig(data?.roomConfig && typeof data.roomConfig === 'object' ? data.roomConfig : DEFAULT_ROOM_CONFIG);
+const L = dataRef.current;
+if (suspiciousDrop(countAll(L), countAll(P))) {
+setHeld({ at: Date.now(), local: countAll(L), remote: countAll(P), P });
+setSync('අවවාදයයි');
+return null;
+}
+setHeld(null);
+const fixes = Object.values(parts).flatMap(p => p.fixes);
 if (fixes.length) { verRef.current++; fixes.forEach(op => queue.push(op)); saveQ(); flush(); }
-const same = (a, c) => JSON.stringify(a) === JSON.stringify(c);
-setBookings(p => same(p, remoteBookings) ? p : remoteBookings);
-setExpenses(p => same(p, e.list) ? p : e.list);
-setDeleteRequests(p => same(p, r.list) ? p : r.list);
-setStaff(p => same(p, st.list) ? p : st.list);
-setAttendance(p => same(p, at.list) ? p : at.list);
-setLeaves(p => same(p, lv.list) ? p : lv.list);
-setChangeRequests(p => same(p, cr.list) ? p : cr.list);
-setBanquets(p => same(p, bq.list) ? p : bq.list);
-setCleaning(p => same(p, cl.list) ? p : cl.list);
-setRoomConfig(p => same(p, remoteRooms) ? p : remoteRooms);
-setSync('Live');
-return { remoteBookings, remoteExpenses: e.list, remoteRequests: r.list, remoteChange: cr.list, remoteBanquets: bq.list };
+applyRemote(P);
+saveSnapshot(P);
+if (!rj0) setSync('Live');
+return { remoteBookings: P.bookings, remoteExpenses: P.expenses, remoteRequests: P.deleteRequests, remoteChange: P.changeRequests, remoteBanquets: P.banquets, remoteApartments: P.apartments };
 } catch (err) { setSync('Offline'); return null; }
 }, []);
 useEffect(() => {
@@ -452,8 +574,32 @@ document.addEventListener('visibilitychange', tick);
 return () => { clearInterval(id); document.removeEventListener('visibilitychange', tick); };
 }, [pull]);
 useEffect(() => {
-if (!isAdmin && ['add', 'bookings', 'banquet', 'cash', 'expenses', 'staff', 'rooms'].includes(tab)) setTab('dashboard');
+if (!isAdmin && ['add', 'bookings', 'banquet', 'apartment', 'income', 'cash', 'expenses', 'staff', 'rooms'].includes(tab)) setTab('dashboard');
 }, [isAdmin, tab]);
+const COLS = ['bookings', 'expenses', 'deleteRequests', 'staff', 'attendance', 'leaves', 'changeRequests', 'banquets', 'cleaning', 'apartments', 'otherIncome', 'incomeSources'];
+const restoreData = async (d) => {
+if (!isOwner) return alert('Restore කළ හැක්කේ Owner ට පමණි.');
+const setters = { bookings: setBookings, expenses: setExpenses, deleteRequests: setDeleteRequests, staff: setStaff, attendance: setAttendance, leaves: setLeaves, changeRequests: setChangeRequests, banquets: setBanquets, cleaning: setCleaning, apartments: setApartments, otherIncome: setOtherIncome, incomeSources: setIncomeSources };
+verRef.current++;
+for (const c of COLS) {
+const list = Array.isArray(d[c]) ? d[c] : [];
+setters[c](list);
+await write(c, list.length ? Object.fromEntries(list.map(r => [r.id, r])) : null);
+}
+if (d.roomConfig && typeof d.roomConfig === 'object') { const rc = normalizeConfig(d.roomConfig); setRoomConfig(rc); await write('roomConfig', rc); }
+setHeld(null);
+alert('Restore කළා.');
+};
+const acceptHeld = () => {
+if (!held || !isOwner) return alert('මෙය කළ හැක්කේ Owner ට පමණි.');
+if (!confirm(`Server එකේ data (${held.remote}) පිළිගෙන මෙම phone එකේ data (${held.local}) මකන්නද?`)) return;
+applyRemote(held.P); setHeld(null); setSync('Live');
+};
+const pushLocalToServer = () => {
+if (!held || !isOwner) return alert('මෙය කළ හැක්කේ Owner ට පමණි.');
+if (!confirm(`මෙම phone එකේ data (${held.local}) server එකට යවා server එකේ data (${held.remote}) ආදේශ කරන්නද?`)) return;
+restoreData(dataRef.current);
+};
 const roleClick = () => {
 if (role !== 'view') { if (confirm('Log out කරන්නද?')) { localStorage.removeItem('gs_login_v2'); setRole('view'); } }
 else { setPinInput(''); setPinError(''); setShowPin(true); }
@@ -542,7 +688,9 @@ const setStatus = async (id, status) => {
 if (!isAdmin) return;
 const t = bookings.find(b => String(b.id) === String(id));
 if (!t) return;
-const u = { ...t, status };
+if (statusLocked(t)) return alert('පැය 48 ඉක්මවා ඇත. Owner ට Request කරන්න.');
+const u = { ...t, status, statusAt: nowMs() };
+if (t.status === 'not_arrived' && status !== 'not_arrived') { const c = findConflict(u, u.id, bookings, roomConfig); if (c) return alert(c); }
 setBookings(bookings.map(b => String(b.id) === String(id) ? u : b));
 await write(`bookings/${id}`, u);
 };
@@ -583,10 +731,10 @@ if (!isNew && !canChange('expenses', f.id)) return alert('පැය 12 ඉක්
 if (!f.title.trim() || f.amount === '') return alert('කරුණාකර වියදම් විස්තරය සහ මුදල ඇතුළත් කරන්න.');
 const latest = await pull();
 const base = latest ? latest.remoteExpenses : expenses;
-const ex = { id: isNew ? Date.now() : f.id, title: f.title.trim(), amount: Number(f.amount), date: f.date, createdAt: isNew ? nowMs() : f.createdAt };
+const ex = { id: isNew ? Date.now() : f.id, title: f.title.trim(), amount: Number(f.amount), date: f.date, note: (f.note || '').trim(), createdAt: isNew ? nowMs() : f.createdAt };
 setExpenses([ex, ...base.filter(x => String(x.id) !== String(ex.id))]);
 await write(`expenses/${ex.id}`, ex);
-if (isNew) { setExpenseMonth(ex.date.slice(0, 7)); setExpForm({ title: '', amount: '', date: todayISO() }); }
+if (isNew) { setExpenseMonth(ex.date.slice(0, 7)); setExpForm({ title: '', amount: '', date: todayISO(), note: '' }); }
 else { setEditingExpense(null); clearReqs('expenses', ex.id); }
 };
 const [attDate, setAttDate] = useState(todayISO());
@@ -603,8 +751,19 @@ const [cashMonth, setCashMonth] = useState(currentMonthISO());
 const [bqMonth, setBqMonth] = useState(currentMonthISO());
 const [bqDate, setBqDate] = useState(todayISO());
 const [showBqForm, setShowBqForm] = useState(false);
-const [bqForm, setBqForm] = useState(emptyBanquet);
+const [bqForm, setBqForm] = useState(emptyBq);
 const [editingBanquet, setEditingBanquet] = useState(null);
+const [aptForm, setAptForm] = useState(emptyApt);
+const [showAptForm, setShowAptForm] = useState(false);
+const [editingApt, setEditingApt] = useState(null);
+const [aptMonth, setAptMonth] = useState(currentMonthISO());
+const [cleanPick, setCleanPick] = useState('');
+const DEFAULT_SOURCES = ['Foods', 'Swimming Pool'];
+const PKG_SHORT = { 'Day Out': 'Day Out', 'Night Out': 'Night Out', '1 Night Standard': 'Standard', 'Custom Time': 'Custom' };
+const [incForm, setIncForm] = useState({ source: 'Foods', amount: '', date: todayISO(), note: '' });
+const [editingIncome, setEditingIncome] = useState(null);
+const [incMonth, setIncMonth] = useState(currentMonthISO());
+const [newSource, setNewSource] = useState('');
 const staffNm = (r) => staff.find(x => String(x.id) === String(r.staffId))?.name || r.staffName || '?';
 const hasReq = (col, id) => changeRequests.some(r => r.col === col && String(r.recId) === String(id));
 const clearReqs = async (col, id) => {
@@ -618,10 +777,8 @@ if (!isOwner) return;
 setChangeRequests(p => p.filter(r => r.id !== id));
 await write(`changeRequests/${id}`, null);
 };
-const colData = { expenses, attendance, leaves, banquets };
-const colSetter = { expenses: setExpenses, attendance: setAttendance, leaves: setLeaves, banquets: setBanquets };
-const nowMs = () => Date.now() + clockRef.current.off;
-const WINDOW_MS = 12 * 3600 * 1000;
+const colData = { expenses, attendance, leaves, banquets, apartments, otherIncome };
+const colSetter = { expenses: setExpenses, attendance: setAttendance, leaves: setLeaves, banquets: setBanquets, apartments: setApartments, otherIncome: setOtherIncome };
 const withinWindow = (rec) => !!rec && !!rec.createdAt && nowMs() - rec.createdAt < WINDOW_MS;
 const canChange = (col, id) => isOwner || (isAdmin && withinWindow((colData[col] || []).find(x => String(x.id) === String(id))));
 const ownerDeleteRec = async (col, id, ask = true) => {
@@ -631,9 +788,21 @@ colSetter[col](p => p.filter(x => String(x.id) !== String(id)));
 await write(`${col}/${id}`, null);
 await clearReqs(col, id);
 };
-const startEdit = (col, rec) => col === 'expenses' ? setEditingExpense({ ...rec }) : col === 'attendance' ? setEditingAtt({ ...rec }) : col === 'banquets' ? setEditingBanquet({ ...rec }) : setEditingLeave({ ...rec, fromDate: rec.fromDate || rec.date, toDate: rec.toDate || rec.fromDate || rec.date });
+const startEdit = (col, rec) => col === 'expenses' ? setEditingExpense({ ...rec }) : col === 'attendance' ? setEditingAtt({ ...rec }) : col === 'banquets' ? setEditingBanquet(normBq(rec)) : col === 'otherIncome' ? setEditingIncome({ ...rec }) : col === 'apartments' ? setEditingApt({ ...rec }) : setEditingLeave({ ...rec, fromDate: rec.fromDate || rec.date, toDate: rec.toDate || rec.fromDate || rec.date });
+const approveStatusReq = async (req) => {
+if (!isOwner) return;
+const isApt = req.col === 'apartments';
+const t = (isApt ? apartments : bookings).find(b => String(b.id) === String(req.recId));
+if (t) {
+const u = { ...t, statusAt: nowMs() };
+(isApt ? setApartments : setBookings)(p => p.map(b => String(b.id) === String(u.id) ? u : b));
+await write(`${req.col}/${u.id}`, u);
+}
+rejectChangeReq(req.id);
+};
 const openFromReq = (req) => {
-const rec = ({ expenses, attendance, leaves, banquets })[req.col].find(x => String(x.id) === String(req.recId));
+if (req.kind === 'status') return approveStatusReq(req);
+const rec = (colData[req.col] || []).find(x => String(x.id) === String(req.recId));
 if (!rec) { alert('මෙම සටහන දැන් නැහැ.'); return rejectChangeReq(req.id); }
 startEdit(req.col, rec);
 };
@@ -751,26 +920,35 @@ await clearReqs('leaves', lv.id);
 const cm = cashMonth || currentMonthISO();
 const cashRows = (() => {
 const map = {};
-const row = (d) => (map[d] = map[d] || { date: d, arrived: 0, advance: 0, count: 0, exp: 0 });
+const row = (d) => (map[d] = map[d] || { date: d, arrived: 0, advance: 0, count: 0, exp: 0, bqAdv: 0, bqPaid: 0, bqBank: 0, inc: 0, incCount: 0 });
 bookings.filter(b => b.status === 'arrived' && b.date && b.date.startsWith(cm)).forEach(b => { const r = row(b.date); r.arrived += Number(b.price) || 0; r.advance += Number(b.advance) || 0; r.count++; });
+banquets.forEach(b => {
+const ad = bqAdvDate(b);
+if (ad && ad.startsWith(cm) && (bqCash(b) > 0 || bqBank(b) > 0)) { const r = row(ad); r.bqAdv += bqCash(b); r.bqBank += bqBank(b); }
+if (b.paid && b.date && b.date.startsWith(cm) && bqBal(b) > 0) { const r = row(b.date); if (b.paid.method === 'cash') r.bqPaid += bqBal(b); else r.bqBank += bqBal(b); }
+});
+otherIncome.filter(x => x.date && x.date.startsWith(cm)).forEach(x => { const r = row(x.date); r.inc += Number(x.amount) || 0; r.incCount++; });
 expenses.filter(x => x.date && x.date.startsWith(cm)).forEach(x => { row(x.date).exp += Number(x.amount) || 0; });
-return Object.values(map).sort((a, b) => a.date.localeCompare(b.date)).map(r => ({ ...r, bal: r.arrived - r.advance - r.exp }));
+return Object.values(map).sort((a, b) => a.date.localeCompare(b.date)).map(r => ({ ...r, bal: r.arrived - r.advance + r.bqAdv + r.bqPaid + r.inc - r.exp }));
 })();
-const cashTotals = cashRows.reduce((t, r) => ({ arrived: t.arrived + r.arrived, advance: t.advance + r.advance, exp: t.exp + r.exp, bal: t.bal + r.bal }), { arrived: 0, advance: 0, exp: 0, bal: 0 });
+const cashTotals = cashRows.reduce((t, r) => ({ arrived: t.arrived + r.arrived, advance: t.advance + r.advance, bqAdv: t.bqAdv + r.bqAdv, bqPaid: t.bqPaid + r.bqPaid, bqBank: t.bqBank + r.bqBank, inc: t.inc + r.inc, exp: t.exp + r.exp, bal: t.bal + r.bal }), { arrived: 0, advance: 0, bqAdv: 0, bqPaid: 0, bqBank: 0, inc: 0, exp: 0, bal: 0 });
 const exportCash = () => downloadCSV(`cash-${cm}.csv`, [
-['Date', 'Arrived bookings', 'Arrived total', 'Advance', 'Expenses', 'Cash balance'],
-...cashRows.map(r => [r.date, r.count, r.arrived, r.advance, r.exp, r.bal]),
-['TOTAL', '', cashTotals.arrived, cashTotals.advance, cashTotals.exp, cashTotals.bal]
+['Date', 'Arrived bookings', 'Arrived total', 'Booking advance', 'Banquet cash advance', 'Banquet cash full paid', 'Banquet bank (not in cash)', 'Other income', 'Expenses', 'Cash balance'],
+...cashRows.map(r => [r.date, r.count, r.arrived, r.advance, r.bqAdv, r.bqPaid, r.bqBank, r.inc, r.exp, r.bal]),
+['TOTAL', '', cashTotals.arrived, cashTotals.advance, cashTotals.bqAdv, cashTotals.bqPaid, cashTotals.bqBank, cashTotals.inc, cashTotals.exp, cashTotals.bal]
 ]);
 const saveBanquet = async (f, isNew) => {
 if (!isAdmin) return;
 if (!isNew && !canChange('banquets', f.id)) return alert('පැය 12 ඉක්මවා ඇත. Owner ට Request කරන්න.');
 if (!f.name.trim() || !(f.partyType || '').trim() || f.total === '' || !f.date || !f.fromTime || !f.toTime) return alert('නම, Party type, මුළු මුදල, දිනය සහ වේලාවන් ඇතුළත් කරන්න.');
+const bank = Number(f.bankAdv) || 0, cash = Number(f.cashAdv) || 0, total = Number(f.total) || 0;
+if (bank + cash > total) return alert('Bank + Cash Advance මුළු මුදලට වඩා වැඩියි.');
 const latest = await pull();
 const base = latest ? latest.remoteBanquets : banquets;
 const rec = {
 ...f, id: isNew ? Date.now() : f.id, name: f.name.trim(), partyType: f.partyType.trim(),
-guests: Number(f.guests) || 0, total: Number(f.total) || 0, advance: Number(f.advance) || 0,
+guests: Number(f.guests) || 0, total, bankAdv: bank, cashAdv: cash, advance: bank + cash, advDate: f.advDate || todayISO(),
+paid: f.paid || null,
 phone: (f.phone || '').trim(), address: (f.address || '').trim(), note: (f.note || '').trim(),
 createdAt: isNew ? nowMs() : f.createdAt
 };
@@ -779,8 +957,25 @@ const clash = base.find(b => String(b.id) !== String(rec.id) && overlaps(bqInter
 if (clash) return alert(`එම වෙලාවට Hall එක දැනටමත් "${clash.name}" (${clash.date} ${clash.fromTime}–${clash.toTime}) සඳහා Book වී ඇත.`);
 setBanquets([rec, ...base.filter(b => String(b.id) !== String(rec.id))]);
 await write(`banquets/${rec.id}`, rec);
-if (isNew) { setBqForm(emptyBanquet()); setShowBqForm(false); setBqDate(rec.date); setBqMonth(rec.date.slice(0, 7)); }
+if (isNew) { setBqForm(emptyBq()); setShowBqForm(false); setBqDate(rec.date); setBqMonth(rec.date.slice(0, 7)); }
 else { setEditingBanquet(null); clearReqs('banquets', rec.id); }
+};
+const markBqPaid = async (b, method) => {
+if (!isAdmin || b.paid) return;
+if ((b.date || '') > todayISO()) return alert('Full Paid ලකුණු කළ හැක්කේ Banquet දිනයේ සිට පමණයි.');
+const bal = bqBal(b);
+if (!confirm(`${b.name}: ඉතිරි Rs. ${bal.toLocaleString()} ${method === 'cash' ? 'Cash' : 'Bank'} මගින් ලැබුණා ලෙස Full Paid ලකුණු කරන්නද?`)) return;
+const u = { ...b, paid: { method, amount: bal, date: b.date, at: nowMs() } };
+setBanquets(p => p.map(x => String(x.id) === String(u.id) ? u : x));
+await write(`banquets/${u.id}`, u);
+};
+const canUnpay = (b) => !!b.paid && (isOwner || (isAdmin && nowMs() - (b.paid.at || 0) < WINDOW_MS));
+const undoBqPaid = async (b) => {
+if (!canUnpay(b)) return alert('පැය 12 ඉක්මවා ඇත. Owner ට පමණක් Full Paid ඉවත් කළ හැක.');
+if (!confirm('Full Paid ලකුණ ඉවත් කරන්නද?')) return;
+const u = { ...b }; delete u.paid;
+setBanquets(p => p.map(x => String(x.id) === String(u.id) ? u : x));
+await write(`banquets/${u.id}`, u);
 };
 const bm = bqMonth || currentMonthISO();
 const [bqY, bqM] = bm.split('-').map(Number);
@@ -790,30 +985,48 @@ const bqShift = (d) => { let m = bqM + d, y = bqY; if (m < 1) { m = 12; y--; } i
 const bqSort = (a, b) => (a.date + (a.fromTime || '')).localeCompare(b.date + (b.fromTime || ''));
 const bqMonthList = banquets.filter(b => b.date && b.date.startsWith(bm)).sort(bqSort);
 const bqDayList = banquets.filter(b => b.date === bqDate).sort(bqSort);
-const bqTotals = bqMonthList.reduce((t, b) => ({ n: t.n + 1, guests: t.guests + (Number(b.guests) || 0), total: t.total + (Number(b.total) || 0), adv: t.adv + (Number(b.advance) || 0) }), { n: 0, guests: 0, total: 0, adv: 0 });
+const bqTotals = bqMonthList.reduce((t, b) => ({ n: t.n + 1, guests: t.guests + (Number(b.guests) || 0), total: t.total + (Number(b.total) || 0), bank: t.bank + bqBank(b), cash: t.cash + bqCash(b), bal: t.bal + (b.paid ? 0 : bqBal(b)) }), { n: 0, guests: 0, total: 0, bank: 0, cash: 0, bal: 0 });
 const exportBanquets = () => downloadCSV(`banquet-${bm}.csv`, [
-['Date', 'From', 'To', 'Name', 'Party type', 'Guests', 'Total', 'Advance', 'Balance', 'Phone', 'Address', 'Note'],
-...bqMonthList.map(b => [b.date, b.fromTime, b.toTime, b.name, b.partyType, b.guests, b.total, b.advance, Math.max(0, (b.total || 0) - (b.advance || 0)), b.phone, b.address, b.note])
+['Date', 'From', 'To', 'Name', 'Party type', 'Guests', 'Price', 'Bank advance', 'Cash advance', 'Advance date', 'Balance', 'Full paid', 'Paid method', 'Phone', 'Address', 'Note'],
+...bqMonthList.map(b => [b.date, b.fromTime, b.toTime, b.name, b.partyType, b.guests, b.total, bqBank(b), bqCash(b), bqAdvDate(b), b.paid ? 0 : bqBal(b), b.paid ? 'Yes' : 'No', b.paid ? b.paid.method : '', b.phone, b.address, b.note])
 ]);
 const renderBanquet = (b, dim = false) => {
-const bal = Math.max(0, (Number(b.total) || 0) - (Number(b.advance) || 0));
+const bank = bqBank(b), cash = bqCash(b), bal = bqBal(b);
+const paid = b.paid;
+const dayCame = (b.date || '') <= todayISO();
 return (
 <div key={b.id} className={`bg-white p-3 rounded-xl border border-purple-200 shadow-sm space-y-1.5 ${dim ? 'opacity-60' : ''}`}>
-<div className="flex justify-between items-start">
+<div className="flex justify-between items-start gap-2">
 <div>
 <p className="text-sm font-bold">{b.name}</p>
 <p className="text-xs text-purple-700 font-semibold">{b.partyType} • අමුත්තන් {b.guests || 0}</p>
 <p className="text-xs text-slate-600">{b.date} • {b.fromTime} → {b.toTime}</p>
 </div>
-<div className="text-right">
-<p className="text-sm font-bold text-emerald-700">Rs. {Number(b.total).toLocaleString()}</p>
-<p className="text-[11px] text-sky-700">Advance {Number(b.advance || 0).toLocaleString()}</p>
-<p className="text-[11px] font-semibold text-slate-700">ඉතිරි {bal.toLocaleString()}</p>
+<div className="text-right shrink-0">
+<p className="text-sm font-bold text-emerald-700">Rs. {Number(b.total || 0).toLocaleString()}</p>
+<p className="text-[11px] text-sky-700">Bank Adv {bank.toLocaleString()}</p>
+<p className="text-[11px] text-amber-700">Cash Adv {cash.toLocaleString()}</p>
+<p className="text-[11px] font-semibold text-slate-700">ඉතිරි {(paid ? 0 : bal).toLocaleString()}</p>
 </div>
 </div>
+{(bank > 0 || cash > 0) && <p className="text-[11px] text-slate-500">Advance ලැබුණු දිනය: {bqAdvDate(b)}</p>}
 {b.phone && <p className="text-xs text-slate-600"><i className="fa-solid fa-phone"></i> <a href={`tel:${b.phone}`} className="text-sky-700 underline">{b.phone}</a></p>}
 {b.address && <p className="text-xs text-slate-600"><i className="fa-solid fa-location-dot"></i> {b.address}</p>}
 {b.note && <p className="text-xs text-slate-600 bg-slate-50 px-2 py-1 rounded">සටහන: {b.note}</p>}
+{paid ? (
+<div className="flex items-center justify-between gap-2 bg-emerald-50 border border-emerald-200 rounded-lg px-2 py-1.5">
+<p className="text-xs font-bold text-emerald-800">✅ Full Paid • {paid.method === 'cash' ? 'Cash' : 'Bank'} • Rs. {Number(paid.amount || 0).toLocaleString()}</p>
+{canUnpay(b) && <button type="button" onClick={() => undoBqPaid(b)} className="text-[11px] font-semibold px-2 py-1 rounded bg-white border border-slate-300 text-slate-600">ඉවත් කරන්න</button>}
+</div>
+) : dayCame ? (
+<div className="space-y-1">
+<p className="text-[11px] font-semibold text-slate-600">ඉතිරි Rs. {bal.toLocaleString()} ලැබුණාද?</p>
+<div className="flex gap-2">
+<button type="button" onClick={() => markBqPaid(b, 'bank')} className="flex-1 py-1.5 rounded-lg text-xs font-bold bg-sky-600 text-white">Full Paid • Bank</button>
+<button type="button" onClick={() => markBqPaid(b, 'cash')} className="flex-1 py-1.5 rounded-lg text-xs font-bold bg-amber-500 text-slate-900">Full Paid • Cash</button>
+</div>
+</div>
+) : <p className="text-[11px] text-slate-400">Full Paid ලකුණු කළ හැක්කේ Banquet දිනයේ සිට.</p>}
 {recActions('banquets', b, `Banquet: ${b.name} • ${b.date} ${b.fromTime}-${b.toTime}`)}
 </div>);
 };
@@ -847,9 +1060,201 @@ const exportStaff = () => downloadCSV(`staff-${sm}.csv`, [
 ...attMonth.map(a => ['Attendance', staffNm(a), `${a.date} ${a.inTime || ''}`, `${a.date} ${a.outTime || ''}`, isPresent(a) ? 'Present' : 'Absent', isPresent(a) ? fmtH(workedMins(a.inTime, a.outTime)) : '', '']),
 ...leaveMonth.map(l => { const [a, b] = leaveRange(l); return ['Leave', staffNm(l), `${l.fromDate || l.date} ${l.fromTime || ''}`, `${l.toDate || l.fromDate || l.date} ${l.toTime || ''}`, 'Leave', fmtH(b - a), l.note]; })
 ]);
+const roomList = allRooms(roomConfig);
+const CARRY_DAYS = 3;
+const hhmm = (m) => new Date(m * 60000).toISOString().slice(11, 16);
+const dStart = ts(attDate, '00:00'), dEnd = ts(attDate, '00:00', 1);
+const roomEvents = (no) => bookings
+.filter(b => b.status !== 'not_arrived' && getInterval(b) && getRooms(b).some(r => (r.roomNumbers || []).map(String).includes(String(no))))
+.map(b => { const iv = getInterval(b); return { b, st: iv[0], en: iv[1] }; })
+.sort((a, c) => a.en - c.en);
+const cleanFor = (b, no) => cleaning.find(c => String(c.bookingId) === String(b.id) && String(c.room) === String(no));
+const roomItems = (no) => {
+const ev = roomEvents(no);
+const items = ev.filter(x => x.en >= dStart && x.en < dEnd).map(x => ({ ...x, c: cleanFor(x.b, no) || null, carry: false }));
+const last = ev.filter(x => x.en < dStart).slice(-1)[0];
+if (last && last.en >= dStart - CARRY_DAYS * 1440 && !ev.some(x => x.st >= last.en && x.st < dEnd)) {
+const lc = cleanFor(last.b, no);
+if (!lc || lc.date === attDate) items.unshift({ ...last, c: lc || null, carry: true });
+}
+return items;
+};
+const extraRecs = cleaning.filter(c => c.date === attDate && c.bookingId === 'manual');
+const roomStates = roomList.map(r => {
+const items = roomItems(r.no);
+const pend = items.filter(i => !i.c);
+const ex = extraRecs.some(c => String(c.room) === String(r.no));
+return { r, items, pend, ex, k: pend.length ? 'dirty' : items.length ? 'done' : 'clean' };
+});
+const allItems = [
+...roomStates.flatMap(x => x.items.map(i => ({ ...i, room: x.r }))),
+...extraRecs.map(c => ({ extra: true, c, room: roomList.find(r => r.no === String(c.room)) || { no: String(c.room), label: c.roomType || '' }, b: null, en: 0 }))
+].sort((a, z) => (a.c ? 1 : 0) - (z.c ? 1 : 0) || a.room.no.localeCompare(z.room.no, undefined, { numeric: true }) || a.en - z.en);
+const cleanPendingN = allItems.filter(i => !i.c).length;
+const cleanDoneN = allItems.filter(i => i.c).length;
+const cleanFreeRooms = roomStates.filter(x => x.k === 'clean' && !x.ex).map(x => x.r.no);
+const cleanTypeOf = (c) => {
+if (c.bookingId === 'manual') return 'Extra';
+const t = c.pkg || (bookings.find(b => String(b.id) === String(c.bookingId)) || {}).type;
+return PKG_SHORT[t] || t || '';
+};
+const cleanSummary = (() => {
+const m = {};
+cleaning.filter(c => c.date === attDate).forEach(c => { const t = cleanTypeOf(c); (m[c.staffName] = m[c.staffName] || []).push(c.room + (t ? ` (${t})` : '')); });
+return Object.entries(m);
+})();
+const unassignedEnding = bookings.filter(b => b.status !== 'not_arrived' && getInterval(b) && isoOfMin(getInterval(b)[1]) === attDate && getRooms(b).some(r => !(r.roomNumbers || []).length)).length;
+const presentCleaners = [...dailyStaff.filter(x => { const r = recFor(x); return r && isPresent(r); }),
+...residentStaff.filter(x => !leaves.some(l => String(l.staffId) === String(x.id) && overlaps(leaveRange(l), dayRange(attDate))))];
+const doClean = async (room, it, staffId) => {
+if (!isAdmin) return;
+if (!staffId) return alert('මුලින් Clean කළ Staff කෙනා තෝරන්න.');
+const st = staff.find(x => String(x.id) === String(staffId));
+if (!st) return;
+if (!it && cleaning.some(c => c.date === attDate && String(c.room) === String(room.no) && c.bookingId === 'manual')) return alert('මෙම කාමරයට අද දවසේ Extra Clean එකක් දැනටමත් සටහන් කර ඇත (උපරිම 1ක්).');
+const rn = String(room.no).replace(/[^A-Za-z0-9_-]/g, '');
+const id = it ? `c_${it.b.id}_${rn}` : `cx_${attDate}_${rn}`;
+const rec = { id, date: attDate, room: String(room.no), roomType: room.key, bookingId: it ? it.b.id : 'manual', pkg: it ? it.b.type : 'Extra', staffId: st.id, staffName: st.name, createdAt: nowMs() };
+setCleaning(p => [rec, ...p.filter(c => c.id !== id)]);
+await write(`cleaning/${id}`, rec);
+};
+const undoClean = async (rec) => {
+if (!isAdmin || !rec || !confirm(`${rec.room} Clean සටහන ඉවත් කරන්නද?`)) return;
+setCleaning(p => p.filter(c => c.id !== rec.id));
+await write(`cleaning/${rec.id}`, null);
+};
+const tapRoom = (room) => {
+if (!isAdmin) return;
+const x = roomStates.find(y => y.r.no === room.no);
+if (!x) return;
+if (x.pend.length) return doClean(room, x.pend[0], cleanPick);
+if (!cleanPick) return alert('මුලින් Clean කළ Staff කෙනා තෝරන්න.');
+if (x.ex) return alert('මෙම කාමරයට අද දවසේ Extra Clean එකක් දැනටමත් සටහන් කර ඇත (උපරිම 1ක්). ඉවත් කිරීමට පහල ලැයිස්තුවේ ✕ ඔබන්න.');
+if (confirm(`${room.no} Extra Clean එකක් ලෙස සටහන් කරන්නද? (දවසකට උපරිම 1ක්)`)) doClean(room, null, cleanPick);
+};
+const aptMonthList = apartments.filter(a => a.checkInDate && a.checkInDate.startsWith(aptMonth))
+.sort((a, b) => (a.checkInDate + (a.checkInTime || '')).localeCompare(b.checkInDate + (b.checkInTime || '')));
+const am = aptMonth || currentMonthISO();
+const aptDays = (() => {
+const [y, m] = am.split('-').map(Number);
+const n = new Date(y, m, 0).getDate();
+const live = apartments.filter(a => a.checkInDate && a.checkOutDate && a.status !== 'not_arrived');
+return Array.from({ length: n }, (_, i) => {
+const iso = `${am}-${pad(i + 1)}`;
+const wd = SI_DAYS[new Date(y, m - 1, i + 1).getDay()];
+const per = APARTMENTS.map(name => ({
+name,
+ins: live.filter(a => a.apt === name && a.checkInDate === iso),
+outs: live.filter(a => a.apt === name && a.checkOutDate === iso && a.checkInDate !== iso),
+stay: live.filter(a => a.apt === name && a.checkInDate < iso && a.checkOutDate > iso)
+}));
+return { iso, day: i + 1, wd, per };
+});
+})();
+const sumBy = (arr, f) => arr.reduce((t, x) => t + (Number(f(x)) || 0), 0);
+const aptStats = (name) => {
+const l = aptMonthList.filter(a => a.apt === name);
+return { list: l, n: l.length, total: sumBy(l, x => x.price), adv: sumBy(l, x => x.advance),
+arr: sumBy(l.filter(x => x.status === 'arrived'), x => x.price), not: sumBy(l.filter(x => x.status === 'not_arrived'), x => x.price) };
+};
+const exportApts = () => downloadCSV(`apartments-${aptMonth}.csv`, [
+['Apartment', 'Guest', 'Check-in', 'Check-out', 'Source', 'Price', 'Advance', 'Balance', 'Status', 'Notes'],
+...aptMonthList.map(a => [a.apt, a.guest, `${a.checkInDate} ${a.checkInTime || ''}`, `${a.checkOutDate} ${a.checkOutTime || ''}`, normalizeSource(a.source), a.price, a.advance || 0, Math.max(0, (a.price || 0) - (a.advance || 0)), a.status, a.notes])
+]);
+const saveApt = async (f, isNew) => {
+if (!isAdmin) return;
+if (!isNew && !canChange('apartments', f.id)) return alert('පැය 12 ඉක්මවා ඇත. Owner ට Request කරන්න.');
+if (!f.guest.trim() || f.price === '' || !f.checkInDate || !f.checkOutDate) return alert('නම, මුදල සහ දින ඇතුළත් කරන්න.');
+const latest = await pull();
+const base = latest ? latest.remoteApartments : apartments;
+const rec = {
+...f, id: isNew ? Date.now() : f.id, guest: f.guest.trim(), price: Number(f.price) || 0, advance: Number(f.advance) || 0,
+source: normalizeSource(f.source), notes: (f.notes || '').trim(), status: isNew ? 'pending' : (f.status || 'pending'),
+createdAt: isNew ? nowMs() : f.createdAt
+};
+const c = findAptConflict(rec, rec.id, base);
+if (c) return alert(c);
+setApartments([rec, ...base.filter(x => String(x.id) !== String(rec.id))]);
+await write(`apartments/${rec.id}`, rec);
+if (isNew) { setAptForm(emptyApt()); setShowAptForm(false); setAptMonth(rec.checkInDate.slice(0, 7)); }
+else { setEditingApt(null); clearReqs('apartments', rec.id); }
+};
+const setAptStatus = async (id, status) => {
+if (!isAdmin) return;
+const t = apartments.find(a => String(a.id) === String(id));
+if (!t) return;
+if (statusLocked(t)) return alert('පැය 48 ඉක්මවා ඇත. Owner ට Request කරන්න.');
+const u = { ...t, status, statusAt: nowMs() };
+if (t.status === 'not_arrived' && status !== 'not_arrived') { const c = findAptConflict(u, u.id, apartments); if (c) return alert(c); }
+setApartments(apartments.map(a => String(a.id) === String(id) ? u : a));
+await write(`apartments/${id}`, u);
+};
+const sourceNames = [...new Set([...DEFAULT_SOURCES, ...incomeSources.map(s => s.name), ...otherIncome.map(x => x.source).filter(Boolean)])];
+const im = incMonth || currentMonthISO();
+const incomeMonthList = otherIncome.filter(x => x.date && x.date.startsWith(im));
+const incomeTotal = sumBy(incomeMonthList, x => x.amount);
+const incomeBySource = sourceNames.map(name => { const l = incomeMonthList.filter(x => x.source === name); return { name, n: l.length, total: sumBy(l, x => x.amount) }; });
+const incomeByDay = (() => {
+const m = {};
+incomeMonthList.forEach(x => { (m[x.date] = m[x.date] || []).push(x); });
+return Object.entries(m).sort((a, b) => b[0].localeCompare(a[0])).map(([date, list]) => ({ date, list: [...list].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)), total: sumBy(list, x => x.amount) }));
+})();
+const exportIncome = () => downloadCSV(`other-income-${im}.csv`, [
+['Date', 'Source', 'Amount', 'Note'],
+...[...incomeMonthList].sort((a, b) => a.date.localeCompare(b.date)).map(x => [x.date, x.source, x.amount, x.note || '']),
+['TOTAL', '', incomeTotal, '']
+]);
+const saveIncome = async (f, isNew) => {
+if (!isAdmin) return;
+if (!isNew && !canChange('otherIncome', f.id)) return alert('පැය 12 ඉක්මවා ඇත. Owner ට Request කරන්න.');
+if (!(f.source || '').trim() || f.amount === '' || !f.date) return alert('ආදායම් මූලාශ්‍රය, මුදල සහ දිනය ඇතුළත් කරන්න.');
+const rec = { id: isNew ? Date.now() : f.id, source: f.source.trim(), amount: Number(f.amount) || 0, date: f.date, note: (f.note || '').trim(), createdAt: isNew ? nowMs() : f.createdAt };
+setOtherIncome(p => [rec, ...p.filter(x => String(x.id) !== String(rec.id))]);
+await write(`otherIncome/${rec.id}`, rec);
+if (isNew) { setIncForm({ source: rec.source, amount: '', date: rec.date, note: '' }); setIncMonth(rec.date.slice(0, 7)); }
+else { setEditingIncome(null); clearReqs('otherIncome', rec.id); }
+};
+const addSource = async (e) => {
+e.preventDefault();
+const name = newSource.trim();
+if (!isAdmin || !name) return;
+if (sourceNames.some(s => s.toLowerCase() === name.toLowerCase())) return alert('මෙම මූලාශ්‍රය දැනටමත් ඇත.');
+const rec = { id: Date.now(), name };
+setIncomeSources(p => [...p, rec]); setNewSource('');
+setIncForm(f => ({ ...f, source: name }));
+await write(`incomeSources/${rec.id}`, rec);
+};
+const removeSource = async (s) => {
+if (!isOwner || !confirm(`"${s.name}" මූලාශ්‍රය ලැයිස්තුවෙන් ඉවත් කරන්නද? (ඒ සඳහා පැරණි ආදායම් සටහන් ඇත්නම් ඒවා මැකෙන්නේ නැහැ)`)) return;
+setIncomeSources(p => p.filter(x => x.id !== s.id));
+await write(`incomeSources/${s.id}`, null);
+};
+const incomeFormJsx = (f, set, onSubmit, onCancel, label) => (
+<form onSubmit={onSubmit} className="space-y-3">
+<div><Lbl t="ආදායම් මූලාශ්‍රය (Source)" />
+<div className="flex flex-wrap gap-1.5">
+{sourceNames.map(s => <button key={s} type="button" onClick={() => set({ ...f, source: s })} className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border ${f.source === s ? 'bg-teal-700 text-white border-teal-700' : 'bg-white text-slate-700 border-slate-300'}`}>{s}</button>)}
+</div></div>
+<div className="grid grid-cols-2 gap-3">
+<div><Lbl t="මුදල (Rs.)" /><input type="number" required min="0" value={f.amount} onChange={e => set({ ...f, amount: e.target.value })} className={inp} /></div>
+<div><Lbl t="දිනය" /><input type="date" required value={f.date} onChange={e => set({ ...f, date: e.target.value })} className={inp} /></div>
+<div className="col-span-2"><Lbl t="සටහන් (Notes)" /><textarea rows="2" value={f.note || ''} onChange={e => set({ ...f, note: e.target.value })} className={inp}></textarea></div>
+</div>
+<div className="flex gap-2">
+{onCancel && <button type="button" onClick={onCancel} className="flex-1 py-2.5 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700">Cancel</button>}
+<button type="submit" className="flex-1 py-2.5 rounded-xl bg-teal-700 text-white text-sm font-bold">{label}</button>
+</div>
+</form>
+);
 const today = todayISO();
+const active = (b) => b.status !== 'not_arrived';
+useEffect(() => {
+if (!isOwner || sync !== 'Live') return;
+try { if (localStorage.getItem('gs_auto_dl') === today) return; localStorage.setItem('gs_auto_dl', today); } catch (e) { return; }
+downloadJSON(`green-stay-auto-${today}.json`, dataRef.current);
+}, [isOwner, sync]);
 const totalRooms = useMemo(() => Object.values(roomConfig).reduce((s, r) => s + (Number(r.total) || 0), 0), [roomConfig]);
-const todayBookings = bookings.filter(b => shownOnDate(b, today));
+const todayBookings = bookings.filter(b => shownOnDate(b, today) && active(b));
 const todayDayOut = todayBookings.filter(b => b.type === 'Day Out').reduce((s, b) => s + getBookingRoomCount(b), 0);
 const todayNight = todayBookings.filter(b => b.type === 'Night Out' || b.type === '1 Night Standard').reduce((s, b) => s + getBookingRoomCount(b), 0);
 const calendarDays = useMemo(() => {
@@ -860,50 +1265,15 @@ for (let d = 1; d <= n; d++) cells.push({ day: d, iso: `${calYear}-${pad(calMont
 return cells;
 }, [calYear, calMonth]);
 const selBookings = bookings.filter(b => shownOnDate(b, selDate));
-const availability = Object.entries(roomConfig).map(([key, info]) => ({
-key, label: info.label, soft: info.soft,
-available: Math.max(0, (Number(info.total) || 0) - peak(selBookings, key, dayRange(selDate)))
-}));
-const slotOf = (b) => b.type === 'Day Out' ? 'day' : b.type === 'Night Out' ? 'night' : 'std';
-const SLOT_LABEL = { day: 'Day Out', night: 'Night Out', std: 'Standard / Custom' };
-const cleanRows = (() => {
-const rows = [];
-bookings.filter(b => shownOnDate(b, attDate)).forEach(b => {
-getRooms(b).forEach(r => {
-const nums = (r.roomNumbers || []).map(String);
-const qty = Math.max(1, Number(r.qty) || 1);
-const list = nums.length ? nums : Array.from({ length: qty }, (_, k) => `${r.roomType} #${k + 1}`);
-list.forEach(n => rows.push({ id: `c_${attDate}_${b.id}_${String(n).replace(/[^A-Za-z0-9_-]/g, '')}`, room: n, noNum: !nums.length, type: r.roomType, guest: b.guest, slot: slotOf(b) }));
-});
-});
-return rows.sort((a, b) => String(a.room).localeCompare(String(b.room), undefined, { numeric: true }));
-})();
-const presentCleaners = [...dailyStaff.filter(x => { const r = recFor(x); return r && isPresent(r); }),
-...residentStaff.filter(x => !leaves.some(l => String(l.staffId) === String(x.id) && overlaps(leaveRange(l), dayRange(attDate))))];
-const cleanRec = (id) => cleaning.find(c => c.id === id);
-const setCleaner = async (row, staffId) => {
-if (!isAdmin) return;
-if (!staffId) { setCleaning(p => p.filter(c => c.id !== row.id)); await write(`cleaning/${row.id}`, null); return; }
-const st = staff.find(x => String(x.id) === String(staffId));
-if (!st) return;
-const rec = { id: row.id, date: attDate, room: String(row.room), roomType: row.type, slot: row.slot, guest: row.guest, staffId: st.id, staffName: st.name, createdAt: nowMs() };
-setCleaning(p => [rec, ...p.filter(c => c.id !== rec.id)]);
-await write(`cleaning/${rec.id}`, rec);
-};
-const cleanSummary = (() => {
-const m = {};
-cleanRows.forEach(r => { const c = cleanRec(r.id); if (c) { const k = c.staffName; m[k] = m[k] || { day: 0, night: 0, std: 0 }; m[k][r.slot]++; } });
-return Object.entries(m);
-})();
 const computePkgAvail = (iso) => [['Day Out', 'Day Out', 'bg-emerald-50 text-emerald-800 border-emerald-200'], ['Night Out', 'Night Out', 'bg-indigo-50 text-indigo-800 border-indigo-200'], ['1 Night Standard', 'Standard', 'bg-amber-50 text-amber-800 border-amber-200']].map(([id, label, soft]) => {
 const [ft, tt, nx] = PKG_TIMES[id];
 const win = [ts(iso, ft), ts(iso, tt, nx)];
 const perType = Object.entries(roomConfig).map(([key, info]) => {
-const ov = bookings.filter(b => overlaps(getInterval(b), win));
+const ov = bookings.filter(b => active(b) && overlaps(getInterval(b), win));
 const used = new Set(); let unassigned = 0;
 ov.forEach(b => getRooms(b).filter(r => r.roomType === key).forEach(r => { const n = (r.roomNumbers || []).map(String); n.forEach(x => used.add(x)); unassigned += Math.max(0, (Number(r.qty) || 1) - n.length); }));
 const free = (info.rooms || []).map(String).filter(n => !used.has(n));
-return { key, label: info.label, left: Math.max(0, (Number(info.total) || 0) - peak(bookings, key, win)), free, unassigned };
+return { key, label: info.label, left: Math.max(0, (Number(info.total) || 0) - peak(bookings.filter(active), key, win)), free, unassigned };
 });
 return { id, label, soft, total: perType.reduce((s, x) => s + x.left, 0), perType };
 });
@@ -942,12 +1312,16 @@ const exportBookings = () => downloadCSV(`bookings-${bookingMonth}.csv`, [
 ['Date', 'Guest', 'Rooms', 'Package', 'Source', 'Price', 'Advance', 'Balance', 'Status', 'Notes'],
 ...monthlyBookings.map(b => [b.date, b.guest, formatBookingRoomsText(b), renderPackageText(b), normalizeSource(b.source), b.price, b.advance || 0, Math.max(0, (b.price || 0) - (b.advance || 0)), b.status, b.notes])
 ]);
-const exportExpenses = () => downloadCSV(`expenses-${expenseMonth}.csv`, [['Date', 'Title', 'Amount'], ...monthlyExpenses.map(x => [x.date, x.title, x.amount])]);
-const fullBackup = () => downloadJSON(`green-stay-backup-${today}.json`, { bookings, expenses, deleteRequests, roomConfig, staff, attendance, leaves, changeRequests, banquets, cleaning });
+const exportExpenses = () => downloadCSV(`expenses-${expenseMonth}.csv`, [['Date', 'Title', 'Amount', 'Note'], ...monthlyExpenses.map(x => [x.date, x.title, x.amount, x.note || ''])]);
+const fullBackup = () => downloadJSON(`green-stay-backup-${today}.json`, { bookings, expenses, deleteRequests, roomConfig, staff, attendance, leaves, changeRequests, banquets, cleaning, apartments, otherIncome, incomeSources });
+const lockBtn = (col, rec, label) => (
+<button type="button" onClick={() => { setReqTarget({ kind: 'status', col, rec, label }); setReqReason(''); }} className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-300">🔒 Status Change Request</button>
+);
 const renderBookingCard = (b) => {
 const decided = b.status === 'arrived' || b.status === 'not_arrived';
 const adv = Number(b.advance) || 0, price = Number(b.price) || 0;
-const hasReq = deleteRequests.some(r => String(r.bookingId) === String(b.id));
+const delPending = deleteRequests.some(r => String(r.bookingId) === String(b.id));
+const statusPending = hasReq('bookings', b.id);
 const badge = (st, txt, cls, hov) => b.status === st && (
 <button type="button" disabled={!isAdmin} onClick={() => setStatus(b.id, st === 'arrived' ? 'not_arrived' : 'arrived')}
 className={`inline-block mt-1 text-[11px] px-2 py-0.5 rounded-full font-semibold ${cls} ${isAdmin ? 'cursor-pointer ' + hov : ''}`}>{txt}</button>
@@ -961,7 +1335,8 @@ return (
 <p className="text-xs text-slate-600 mt-0.5">කාණ්ඩය: <span className="font-semibold">{normalizeSource(b.source)}</span>{normalizeSource(b.source) === NIRMAL && <span className="ml-2 text-sky-700 font-bold">Nights: {roomNights(b)}</span>}</p>
 {adv > 0 && <p className="text-xs text-sky-700 mt-0.5">Advance: <span className="font-bold">Rs. {adv.toLocaleString()}</span> • ඉතිරි: <span className="font-semibold">Rs. {Math.max(0, price - adv).toLocaleString()}</span></p>}
 {b.notes && <p className="text-xs text-slate-600 mt-1 bg-slate-50 px-2 py-1 rounded">සටහන: {b.notes}</p>}
-{hasReq && <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded mt-1 inline-block font-semibold">Delete Request Pending</p>}
+{delPending && <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded mt-1 inline-block font-semibold">Delete Request Pending</p>}
+{statusPending && <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded mt-1 inline-block font-semibold">Status Request Pending</p>}
 </div>
 <div className="text-right">
 <p className="text-sm font-bold text-emerald-700">Rs. {price.toLocaleString()}</p>
@@ -976,19 +1351,56 @@ return (
 </div>
 )}
 {isAdmin && (
-<div className="flex items-center justify-end gap-2 pt-1.5 border-t border-slate-100">
+<div className="flex items-center justify-end gap-2 pt-1.5 border-t border-slate-100 flex-wrap">
+{role === 'admin' && decided && statusLocked(b) && !statusPending && lockBtn('bookings', b, `Booking Status: ${b.guest} • ${b.date}`)}
 <button type="button" onClick={() => setEditingBooking({ ...b, source: normalizeSource(b.source), roomSelections: getRooms(b).map(i => ({ ...i })) })} className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-100 text-slate-700"><i className="fa-solid fa-pen"></i> Edit</button>
 {isOwner && <button type="button" onClick={() => ownerDelete(b.id)} className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-rose-50 text-rose-700 border border-rose-200"><i className="fa-solid fa-trash"></i> Delete</button>}
-{role === 'admin' && <button type="button" disabled={hasReq} onClick={() => { setDelBooking(b); setDelReason(''); }}
-className={`px-2.5 py-1 rounded-lg text-xs font-semibold border bg-amber-50 text-amber-800 border-amber-300 ${hasReq ? 'opacity-60' : ''}`}><i className="fa-solid fa-paper-plane"></i> {hasReq ? 'Requested' : 'Request Delete'}</button>}
+{role === 'admin' && <button type="button" disabled={delPending} onClick={() => { setDelBooking(b); setDelReason(''); }}
+className={`px-2.5 py-1 rounded-lg text-xs font-semibold border bg-amber-50 text-amber-800 border-amber-300 ${delPending ? 'opacity-60' : ''}`}><i className="fa-solid fa-paper-plane"></i> {delPending ? 'Requested' : 'Request Delete'}</button>}
 </div>
 )}
 </div>
 );
 };
+const renderAptCard = (a) => {
+const decided = a.status === 'arrived' || a.status === 'not_arrived';
+const adv = Number(a.advance) || 0, price = Number(a.price) || 0;
+const pend = hasReq('apartments', a.id);
+const badge = (st, txt, cls) => a.status === st && (
+<button type="button" disabled={!isAdmin} onClick={() => setAptStatus(a.id, st === 'arrived' ? 'not_arrived' : 'arrived')}
+className={`inline-block mt-1 text-[11px] px-2 py-0.5 rounded-full font-semibold ${cls}`}>{txt}</button>
+);
+return (
+<div key={a.id} className="bg-white p-3 rounded-xl border border-cyan-200 shadow-sm space-y-2">
+<div className="flex justify-between items-start">
+<div>
+<span className="text-[11px] font-bold bg-cyan-100 text-cyan-800 px-2 py-0.5 rounded-full">{a.apt}</span>
+<p className="text-sm font-bold mt-1">{a.guest}</p>
+<p className="text-xs text-slate-600">{a.checkInDate} {a.checkInTime} → {a.checkOutDate} {a.checkOutTime}</p>
+<p className="text-xs text-slate-600">කාණ්ඩය: <span className="font-semibold">{normalizeSource(a.source)}</span></p>
+{adv > 0 && <p className="text-xs text-sky-700">Advance: <b>Rs. {adv.toLocaleString()}</b> • ඉතිරි: <b>Rs. {Math.max(0, price - adv).toLocaleString()}</b></p>}
+{a.notes && <p className="text-xs text-slate-600 mt-1 bg-slate-50 px-2 py-1 rounded">සටහන: {a.notes}</p>}
+</div>
+<div className="text-right">
+<p className="text-sm font-bold text-emerald-700">Rs. {price.toLocaleString()}</p>
+{badge('arrived', 'පැමිණියා', 'bg-emerald-100 text-emerald-800')}
+{badge('not_arrived', 'නොපැමිණි', 'bg-rose-100 text-rose-800')}
+</div>
+</div>
+{isAdmin && !decided && (
+<div className="flex gap-2 pt-2 border-t border-slate-100">
+<button type="button" onClick={() => setAptStatus(a.id, 'arrived')} className="flex-1 py-1.5 rounded-lg text-xs font-semibold border bg-emerald-50 text-emerald-700 border-emerald-200"><i className="fa-solid fa-check"></i> පැමිණියා</button>
+<button type="button" onClick={() => setAptStatus(a.id, 'not_arrived')} className="flex-1 py-1.5 rounded-lg text-xs font-semibold border bg-rose-50 text-rose-700 border-rose-200"><i className="fa-solid fa-xmark"></i> නොපැමිණි</button>
+</div>
+)}
+{role === 'admin' && decided && statusLocked(a) && !pend && <div className="flex justify-end">{lockBtn('apartments', a, `Apartment Status: ${a.apt} • ${a.guest} • ${a.checkInDate}`)}</div>}
+{isAdmin && <div className="pt-1.5 border-t border-slate-100">{recActions('apartments', a, `Apartment: ${a.apt} • ${a.guest} • ${a.checkInDate}`)}</div>}
+</div>
+);
+};
 const roleStyle = role === 'owner' ? 'bg-amber-400 text-slate-900 border-amber-300' : role === 'admin' ? 'bg-sky-300 text-slate-900 border-sky-200' : 'bg-emerald-800 text-emerald-200 border-emerald-600';
 const navItems = [['dashboard', 'fa-house', 'Home'], ['calendar', 'fa-calendar-days', 'Calendar'],
-...(isAdmin ? [['add', 'fa-circle-plus', 'Add'], ['bookings', 'fa-list-check', 'Bookings'], ['banquet', 'fa-champagne-glasses', 'Banquet'], ['cash', 'fa-sack-dollar', 'Cash'], ['expenses', 'fa-receipt', 'Expenses'], ['staff', 'fa-user-clock', 'Staff'], ['rooms', 'fa-bed', 'Rooms']] : [])];
+...(isAdmin ? [['add', 'fa-circle-plus', 'Add'], ['bookings', 'fa-list-check', 'Bookings'], ['banquet', 'fa-champagne-glasses', 'Banquet'], ['apartment', 'fa-building', 'Apartment'], ['income', 'fa-coins', 'Income'], ['cash', 'fa-sack-dollar', 'Cash'], ['expenses', 'fa-receipt', 'Expenses'], ['staff', 'fa-user-clock', 'Staff'], ['rooms', 'fa-bed', 'Rooms']] : [])];
 const card = 'bg-white p-4 rounded-xl border border-slate-200 shadow-sm';
 return (
 <div className="max-w-md mx-auto bg-white min-h-screen shadow-xl relative pb-20">
@@ -1005,21 +1417,34 @@ return (
 </div>
 </header>
 <main className="p-4">
+{rejectMsg && <div className="bg-rose-50 border border-rose-300 rounded-xl p-3 mb-3 text-xs text-rose-800 flex justify-between gap-2"><span>⚠️ {rejectMsg}</span><button type="button" onClick={() => setRejectMsg('')} className="font-bold">✕</button></div>}
+{held && (
+<div className="bg-rose-50 border border-rose-300 rounded-xl p-3 mb-3 space-y-2">
+<p className="text-xs font-bold text-rose-900">⚠️ Server එකේ data සැලකිය යුතු ලෙස අඩුයි (server: {held.remote} • මෙම phone: {held.local})</p>
+<p className="text-[11px] text-rose-800">ආරක්ෂාවට මෙම phone එකේ data පරණ ඒවා මැකුවේ නැහැ. Rooms → Backup කොටසෙන් දැන්ම Backup එකක් බාගන්න.</p>
+{isOwner ? (
+<div className="flex gap-2">
+<button type="button" onClick={pushLocalToServer} className="flex-1 py-1.5 rounded-lg text-xs font-bold bg-emerald-700 text-white">Phone data → Server</button>
+<button type="button" onClick={acceptHeld} className="flex-1 py-1.5 rounded-lg text-xs font-semibold bg-slate-100 text-slate-700">Server data පිළිගන්න</button>
+</div>
+) : <p className="text-[11px] text-rose-700">මෙය තීරණය කළ හැක්කේ Owner ට පමණි.</p>}
+</div>
+)}
 {tab === 'dashboard' && (
 <div className="space-y-4">
 {isOwner && changeRequests.length > 0 && (
 <div className="bg-amber-50 border border-amber-300 rounded-xl p-3.5 space-y-2.5">
-<h2 className="text-xs font-bold text-amber-900 uppercase">Edit / Delete Requests ({changeRequests.length})</h2>
+<h2 className="text-xs font-bold text-amber-900 uppercase">Edit / Delete / Status Requests ({changeRequests.length})</h2>
 {changeRequests.map(req => (
 <div key={req.id} className="bg-white p-3 rounded-lg border border-amber-200 space-y-1.5">
-<p className="text-sm font-bold">{req.kind === 'delete' ? 'Delete Request' : 'Edit Request'}</p>
+<p className="text-sm font-bold">{req.kind === 'delete' ? 'Delete Request' : req.kind === 'status' ? 'Status අගුල ඇරීමේ Request' : 'Edit Request'}</p>
 <p className="text-xs text-slate-600">{req.label}</p>
 <p className="text-xs text-slate-600">හේතුව: <span className="font-semibold">{req.reason}</span></p>
 <p className="text-[11px] text-slate-400">{req.requestedAt}</p>
 <div className="flex gap-2 pt-1.5 border-t border-slate-100">
 {req.kind === 'delete'
 ? <button type="button" onClick={() => ownerDeleteRec(req.col, req.recId, false)} className="flex-1 py-1.5 rounded-lg text-xs font-bold bg-rose-600 text-white">Approve Delete</button>
-: <button type="button" onClick={() => openFromReq(req)} className="flex-1 py-1.5 rounded-lg text-xs font-bold bg-emerald-700 text-white">Edit කරන්න</button>}
+: <button type="button" onClick={() => openFromReq(req)} className="flex-1 py-1.5 rounded-lg text-xs font-bold bg-emerald-700 text-white">{req.kind === 'status' ? 'අගුල ඇරින්න (පැය 48ක්)' : 'Edit කරන්න'}</button>}
 <button type="button" onClick={() => rejectChangeReq(req.id)} className="flex-1 py-1.5 rounded-lg text-xs font-semibold bg-slate-100 text-slate-700">Reject</button>
 </div>
 </div>
@@ -1075,9 +1500,9 @@ return (
 </div>
 <div className="bg-emerald-50/60 border border-emerald-100 rounded-xl p-3.5">
 <h2 className="text-sm font-bold text-emerald-900 mb-2.5"><i className="fa-solid fa-bell text-emerald-700"></i> ඊළඟ Booking සටහන්</h2>
-{bookings.filter(b => b.date >= today).length === 0 ? <p className="text-xs text-slate-500 text-center py-4">ඉදිරි Bookings කිසිවක් නොමැත.</p> : (
+{bookings.filter(b => b.date >= today && active(b)).length === 0 ? <p className="text-xs text-slate-500 text-center py-4">ඉදිරි Bookings කිසිවක් නොමැත.</p> : (
 <div className="space-y-2">
-{bookings.filter(b => b.date >= today).sort((a, b) => a.date.localeCompare(b.date)).slice(0, 5).map(b => (
+{bookings.filter(b => b.date >= today && active(b)).sort((a, b) => a.date.localeCompare(b.date)).slice(0, 5).map(b => (
 <div key={b.id} className="bg-white p-3 rounded-lg border border-slate-100 shadow-sm flex justify-between items-center">
 <div>
 <p className="text-sm font-bold">{b.guest} <span className="text-xs font-normal text-slate-500">({formatBookingRoomsText(b)})</span></p>
@@ -1103,7 +1528,7 @@ return (
 <div className="grid grid-cols-7 gap-1">
 {calendarDays.map((cell, i) => {
 if (!cell) return <div key={i} className="h-10"></div>;
-const has = bookings.some(b => shownOnDate(b, cell.iso));
+const has = bookings.some(b => active(b) && shownOnDate(b, cell.iso));
 const sel = selDate === cell.iso;
 return (
 <button key={cell.iso} onClick={() => setSelDate(cell.iso)} className={`h-10 rounded-lg flex flex-col items-center justify-center text-xs ${sel ? 'bg-emerald-700 text-white font-bold shadow' : today === cell.iso ? 'bg-emerald-50 text-emerald-800 font-bold border border-emerald-300' : 'hover:bg-slate-100 text-slate-700'}`}>
@@ -1126,7 +1551,7 @@ return (
 </div>
 ))}
 </div>
-<p className="text-[10px] text-slate-400 mt-2">Room අංක දමා ඇති Bookings අනුව ඉතිරි අංක පෙන්වයි. අංක දමා නැති Booking තිබේ නම් ගණන පමණක් පෙන්වයි. එක් එක් Package එකේ වෙලාව තුළ Booking අනුව ගණනය කර ඇත.</p>
+<p className="text-[10px] text-slate-400 mt-2">නොපැමිණි ලකුණු කළ Bookings වල කාමර නිදහස් ලෙස ගණන් ගනී.</p>
 </div>
 <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5">
 <h3 className="text-sm font-bold mb-3">{selDate} Bookings ({selBookings.length})</h3>
@@ -1185,7 +1610,7 @@ return (
 {monthlyExpenses.length === 0 ? <div className="bg-white p-6 rounded-xl border text-center text-xs text-slate-500">මෙම මාසය සඳහා වියදම් නොමැත.</div> : monthlyExpenses.map(ex => (
 <div key={ex.id} className="bg-white p-3 rounded-xl border border-slate-200 shadow-sm space-y-2">
 <div className="flex justify-between items-center">
-<div><p className="text-sm font-bold">{ex.title}</p><p className="text-xs text-slate-500">{ex.date}</p></div>
+<div><p className="text-sm font-bold">{ex.title}</p><p className="text-xs text-slate-500">{ex.date}</p>{ex.note && <p className="text-xs text-slate-600 bg-slate-50 px-2 py-1 rounded mt-1">සටහන: {ex.note}</p>}</div>
 <span className="text-sm font-bold text-rose-700">Rs. {Number(ex.amount).toLocaleString()}</span>
 </div>
 {recActions('expenses', ex, `වියදම: ${ex.title} • Rs. ${ex.amount} • ${ex.date}`)}
@@ -1239,22 +1664,59 @@ return (
 {rec && recActions('attendance', rec, `${st.name} • ${attDate} • ${isPresent(rec) ? `In ${rec.inTime || '--'} / Out ${rec.outTime || '--'}` : 'නොපැමිණි'}`)}
 </div>); })}
 </div>
-<div className={card + ' space-y-2'}>
+<div className={card + ' space-y-3'}>
 <h2 className="text-sm font-bold border-b pb-2">🧹 Room Cleaning <span className="text-xs font-normal text-slate-500">({attDate})</span></h2>
-{cleanRows.length === 0 ? <p className="text-xs text-slate-500 text-center py-3">මෙම දිනයට Room Bookings නැහැ.</p> : (
+{presentCleaners.length === 0 ? <p className="text-[11px] text-amber-700 bg-amber-50 rounded px-2 py-1">මෙම දිනයට පැමිණි Staff කිසිවෙක් Attendance එකේ සටහන් කර නැහැ. මුලින් ඉහළින් "පැමිණියා" ලකුණු කරන්න.</p> : (
 <div className="space-y-1.5">
-{cleanRows.map(r => { const c = cleanRec(r.id); return (
-<div key={r.id} className={`flex items-center gap-2 border rounded-lg p-2 ${c ? 'bg-emerald-50 border-emerald-200' : 'bg-white border-slate-200'}`}>
-<div className="w-28 shrink-0"><p className="text-sm font-bold">{r.noNum ? r.type : r.room}</p><p className="text-[10px] text-slate-500 leading-tight">{r.noNum ? 'අංක නැත' : r.type} • {SLOT_LABEL[r.slot]}</p></div>
-<select value={c ? c.staffId : ''} onChange={e => setCleaner(r, e.target.value)} className={inp + ' !p-1.5 flex-1 min-w-0'}>
-<option value="">— Clean කළ කෙනා —</option>
-{presentCleaners.map(st => <option key={st.id} value={st.id}>{st.name}</option>)}
-{c && !presentCleaners.some(st => String(st.id) === String(c.staffId)) && <option value={c.staffId}>{c.staffName}</option>}
-</select>
-</div>); })}
-</div>)}
-{presentCleaners.length === 0 && <p className="text-[11px] text-amber-700 bg-amber-50 rounded px-2 py-1">මෙම දිනයට පැමිණි Staff කිසිවෙක් Attendance එකේ සටහන් කර නැහැ.</p>}
-{cleanSummary.length > 0 && <div className="bg-slate-50 rounded-lg p-2 space-y-0.5"><p className="text-[11px] font-bold text-slate-600">සාරාංශය</p>{cleanSummary.map(([n, v]) => <p key={n} className="text-xs"><b>{n}</b>: Day {v.day} • Night {v.night} • Std {v.std}</p>)}</div>}
+<p className="text-[11px] font-semibold text-slate-600">1) Clean කළ Staff කෙනා තෝරන්න  2) පහල ලැයිස්තුවේ "Clean කළා" ඔබන්න (නැත්නම් කාමරය ඔබන්න). Extra Clean එක කාමරයකට දවසකට උපරිම 1යි.</p>
+<div className="flex flex-wrap gap-1.5">
+{presentCleaners.map(st => <button key={st.id} type="button" onClick={() => setCleanPick(String(st.id))} className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border ${String(cleanPick) === String(st.id) ? 'bg-emerald-700 text-white border-emerald-700' : 'bg-white text-slate-700 border-slate-300'}`}>{st.name}</button>)}
+</div>
+</div>
+)}
+<div className="grid grid-cols-4 gap-1.5">
+{roomStates.map(({ r, items, pend, ex, k }) => (
+<button key={r.no} type="button" onClick={() => tapRoom(r)} className={`p-1.5 rounded-lg border text-center ${k === 'dirty' ? 'bg-amber-50 border-amber-300' : (k === 'done' || ex) ? 'bg-emerald-100 border-emerald-400' : 'bg-sky-50 border-sky-200 opacity-80'}`}>
+<p className="text-sm font-bold">{r.no}</p>
+<p className="text-[10px] leading-tight truncate text-slate-600">{k === 'dirty' ? pend.map(i => PKG_SHORT[i.b.type] || i.b.type).join('+') + ' Clean ඕන' : k === 'done' ? items.map(i => PKG_SHORT[i.b.type] || i.b.type).join('+') + ' ✓' : ex ? 'Extra ✓' : '✓ Clean'}</p>
+</button>))}
+</div>
+<div className="flex flex-wrap gap-2 text-[10px] text-slate-500">
+<span><span className="inline-block w-2.5 h-2.5 rounded bg-amber-50 border border-amber-300 align-middle"></span> Clean කළ යුතුයි</span>
+<span><span className="inline-block w-2.5 h-2.5 rounded bg-emerald-100 border border-emerald-400 align-middle"></span> Clean කළා</span>
+<span><span className="inline-block w-2.5 h-2.5 rounded bg-sky-50 border border-sky-200 align-middle"></span> පාවිච්චි වී නැහැ</span>
+</div>
+<div className="space-y-1.5">
+{allItems.length === 0 ? <p className="text-xs text-slate-500 text-center py-2">මෙම දිනයේ අවසන් වන Room Bookings නැහැ.</p> : allItems.map(it => it.extra ? (
+<div key={'x_' + it.c.id} className="flex items-center gap-2 border rounded-lg p-2 bg-emerald-50 border-emerald-200">
+<div className="w-14 shrink-0"><p className="text-sm font-bold">{it.room.no}</p><p className="text-[10px] text-slate-500 leading-tight">{it.room.label}</p></div>
+<div className="flex-1 min-w-0">
+<p className="text-xs font-semibold"><span className="px-1.5 py-0.5 rounded bg-purple-700 text-white text-[10px] mr-1">Extra</span>Extra Clean</p>
+<p className="text-[11px] text-emerald-700 font-semibold">✓ {it.c.staffName} ({it.c.date})</p>
+</div>
+<button type="button" onClick={() => undoClean(it.c)} className="text-xs text-slate-400 px-2 py-1"><i className="fa-solid fa-xmark"></i></button>
+</div>
+) : (
+<div key={it.room.no + '_' + it.b.id} className={`flex items-center gap-2 border rounded-lg p-2 ${it.c ? 'bg-emerald-50 border-emerald-200' : 'bg-amber-50 border-amber-300'}`}>
+<div className="w-14 shrink-0"><p className="text-sm font-bold">{it.room.no}</p><p className="text-[10px] text-slate-500 leading-tight">{it.room.label}</p></div>
+<div className="flex-1 min-w-0">
+<p className="text-xs font-semibold truncate"><span className="px-1.5 py-0.5 rounded bg-slate-800 text-white text-[10px] mr-1">{PKG_SHORT[it.b.type] || it.b.type}</span>{it.b.guest}</p>
+<p className="text-[10px] text-slate-500">{it.carry ? isoOfMin(it.en).slice(5) + ' ' : ''}{hhmm(it.en)} අවසන් • {it.b.status === 'arrived' ? '✅ පැමිණියා' : '⏳ තවම ලකුණු කර නැහැ'}{it.carry && !it.c ? ' • කලින් Clean කර නැහැ' : ''}</p>
+{it.c && <p className="text-[11px] text-emerald-700 font-semibold">✓ {it.c.staffName} ({it.c.date})</p>}
+</div>
+{it.c
+? <button type="button" onClick={() => undoClean(it.c)} className="text-xs text-slate-400 px-2 py-1"><i className="fa-solid fa-xmark"></i></button>
+: <button type="button" onClick={() => doClean(it.room, it, cleanPick)} className="px-2.5 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 text-white shrink-0">Clean කළා</button>}
+</div>
+))}
+</div>
+<div className="bg-slate-50 rounded-lg p-2.5 space-y-1.5">
+<p className="text-xs font-bold text-slate-700">Clean කළා: {cleanDoneN} • Clean කළ යුතුයි: {cleanPendingN}</p>
+{cleanSummary.length === 0 && <p className="text-[11px] text-slate-500">මෙම දිනයේ Clean සටහන් නැහැ.</p>}
+{cleanSummary.map(([n, list]) => <p key={n} className="text-xs"><b>{n}</b> ({list.length}): {list.join(', ')}</p>)}
+<p className="text-xs text-sky-800"><b>පාවිච්චි වී නැහැ (Clean):</b> {cleanFreeRooms.length ? cleanFreeRooms.join(', ') : 'නැහැ'}</p>
+{unassignedEnding > 0 && <p className="text-[10px] text-amber-700">⚠️ Room අංක නොදුන් Booking {unassignedEnding}ක් මෙම දිනයේ අවසන් වෙනවා. ඒවා ගණන් ගෙන නැහැ.</p>}
+</div>
 </div>
 <div className={card + ' space-y-2'}>
 <h2 className="text-sm font-bold border-b pb-2">නැවතී වැඩ කරන Staff</h2>
@@ -1337,6 +1799,63 @@ return (
 </div>
 </div>
 )}
+{tab === 'income' && isAdmin && (
+<div className="space-y-4">
+<div className={card}>
+<h2 className="text-sm font-bold border-b pb-2 mb-3">අලුත් ආදායමක් එකතු කරන්න</h2>
+{incomeFormJsx(incForm, setIncForm, (e) => { e.preventDefault(); saveIncome(incForm, true); }, null, 'ආදායම එකතු කරන්න')}
+</div>
+<form onSubmit={addSource} className={card + ' space-y-2'}>
+<h2 className="text-sm font-bold border-b pb-2">ආදායම් මූලාශ්‍ර (Sources)</h2>
+<div className="flex flex-wrap gap-1.5">
+{sourceNames.map(s => { const rec = incomeSources.find(x => x.name === s); return (
+<span key={s} className="pl-2.5 pr-1.5 py-1 rounded-lg text-xs font-bold border bg-teal-50 text-teal-800 border-teal-200 flex items-center gap-1.5">{s}
+{rec && isOwner && <button type="button" onClick={() => removeSource(rec)}><i className="fa-solid fa-xmark text-[10px]"></i></button>}</span>); })}
+</div>
+<div className="flex gap-2">
+<input type="text" placeholder="අලුත් Source එකක් (උදා: Event)" value={newSource} onChange={e => setNewSource(e.target.value)} className={inp} />
+<button type="submit" className="bg-teal-700 text-white px-3 rounded-lg text-xs font-bold">Add</button>
+</div>
+</form>
+<div className="bg-white p-3 rounded-xl border border-slate-200 shadow-sm flex items-center justify-between gap-2">
+<span className="text-xs font-bold text-slate-600">මාසය:</span>
+<input type="month" value={incMonth} onChange={e => setIncMonth(e.target.value)} className="text-xs font-bold border border-slate-300 rounded-lg px-2.5 py-1.5" />
+<button type="button" onClick={exportIncome} className="text-xs font-bold bg-teal-700 text-white px-3 py-1.5 rounded-lg"><i className="fa-solid fa-file-csv"></i> Excel</button>
+</div>
+<div className="bg-teal-50 border border-teal-200 p-4 rounded-xl flex justify-between items-center">
+<div><p className="text-xs font-semibold text-teal-800">{formatMonthLabel(im)} Other Income මුළු එකතුව</p><p className="text-[11px] text-teal-600">සටහන් {incomeMonthList.length}</p></div>
+<p className="text-lg font-bold text-teal-900">Rs. {incomeTotal.toLocaleString()}</p>
+</div>
+<div className="grid grid-cols-2 gap-2">
+{incomeBySource.map(s => (
+<div key={s.name} className="bg-white border border-slate-200 rounded-xl p-2.5 text-center">
+<p className="text-[11px] font-semibold text-slate-600">{s.name} ({s.n})</p>
+<p className="text-sm font-bold text-teal-800 mt-0.5">Rs. {s.total.toLocaleString()}</p>
+</div>))}
+</div>
+<h3 className="text-xs font-bold text-slate-500 uppercase">දිනපතා ආදායම් විස්තර</h3>
+{incomeByDay.length === 0 ? <div className="bg-white p-6 rounded-xl border text-center text-xs text-slate-500">මෙම මාසය සඳහා ආදායම් සටහන් නැහැ.</div> : incomeByDay.map(d => (
+<div key={d.date} className="bg-white border border-slate-200 rounded-xl p-3 space-y-2 shadow-sm">
+<div className="flex justify-between items-center border-b pb-1.5">
+<p className="text-sm font-bold">{d.date}</p>
+<p className="text-sm font-bold text-teal-800">Rs. {d.total.toLocaleString()}</p>
+</div>
+{d.list.map(x => (
+<div key={x.id} className="space-y-1.5 border-b border-slate-100 pb-2 last:border-0 last:pb-0">
+<div className="flex justify-between items-start gap-2">
+<div className="min-w-0">
+<span className="text-[11px] font-bold bg-teal-100 text-teal-800 px-2 py-0.5 rounded-full">{x.source}</span>
+{x.note && <p className="text-xs text-slate-600 mt-1">සටහන: {x.note}</p>}
+</div>
+<span className="text-sm font-bold text-emerald-700 shrink-0">Rs. {Number(x.amount).toLocaleString()}</span>
+</div>
+{recActions('otherIncome', x, `ආදායම: ${x.source} • Rs. ${x.amount} • ${x.date}`)}
+</div>
+))}
+</div>
+))}
+</div>
+)}
 {tab === 'cash' && isAdmin && (
 <div className="space-y-4">
 <div className="bg-white p-3 rounded-xl border border-slate-200 shadow-sm flex items-center justify-between gap-2">
@@ -1345,19 +1864,28 @@ return (
 <button type="button" onClick={exportCash} className="text-xs font-bold bg-emerald-700 text-white px-3 py-1.5 rounded-lg"><i className="fa-solid fa-file-csv"></i> Excel</button>
 </div>
 <div className="grid grid-cols-2 gap-2">
-<div className="bg-emerald-50 border border-emerald-200 p-3 rounded-xl text-center"><p className="text-[11px] font-semibold text-emerald-800">පැමිණි එකතුව</p><p className="text-sm font-bold text-emerald-900 mt-1">Rs. {cashTotals.arrived.toLocaleString()}</p></div>
-<div className="bg-sky-50 border border-sky-200 p-3 rounded-xl text-center"><p className="text-[11px] font-semibold text-sky-800">Advance</p><p className="text-sm font-bold text-sky-900 mt-1">Rs. {cashTotals.advance.toLocaleString()}</p></div>
-<div className="bg-rose-50 border border-rose-200 p-3 rounded-xl text-center"><p className="text-[11px] font-semibold text-rose-800">වියදම්</p><p className="text-sm font-bold text-rose-900 mt-1">Rs. {cashTotals.exp.toLocaleString()}</p></div>
-<div className="bg-slate-800 p-3 rounded-xl text-center"><p className="text-[11px] text-slate-300">Cash balance</p><p className="text-sm font-bold text-amber-300 mt-1">Rs. {cashTotals.bal.toLocaleString()}</p></div>
+<div className="bg-emerald-50 border border-emerald-200 p-3 rounded-xl text-center"><p className="text-[11px] font-semibold text-emerald-800">පැමිණි Bookings</p><p className="text-sm font-bold text-emerald-900 mt-1">Rs. {cashTotals.arrived.toLocaleString()}</p></div>
+<div className="bg-sky-50 border border-sky-200 p-3 rounded-xl text-center"><p className="text-[11px] font-semibold text-sky-800">Booking Advance (−)</p><p className="text-sm font-bold text-sky-900 mt-1">Rs. {cashTotals.advance.toLocaleString()}</p></div>
+<div className="bg-amber-50 border border-amber-200 p-3 rounded-xl text-center"><p className="text-[11px] font-semibold text-amber-800">Banquet Cash Advance (+)</p><p className="text-sm font-bold text-amber-900 mt-1">Rs. {cashTotals.bqAdv.toLocaleString()}</p></div>
+<div className="bg-purple-50 border border-purple-200 p-3 rounded-xl text-center"><p className="text-[11px] font-semibold text-purple-800">Banquet Cash Full Paid (+)</p><p className="text-sm font-bold text-purple-900 mt-1">Rs. {cashTotals.bqPaid.toLocaleString()}</p></div>
+<div className="bg-teal-50 border border-teal-200 p-3 rounded-xl text-center"><p className="text-[11px] font-semibold text-teal-800">Other Income (+)</p><p className="text-sm font-bold text-teal-900 mt-1">Rs. {cashTotals.inc.toLocaleString()}</p></div>
+<div className="bg-rose-50 border border-rose-200 p-3 rounded-xl text-center"><p className="text-[11px] font-semibold text-rose-800">වියදම් (−)</p><p className="text-sm font-bold text-rose-900 mt-1">Rs. {cashTotals.exp.toLocaleString()}</p></div>
 </div>
-<p className="text-[11px] text-slate-500">Cash = පැමිණි (✅) Bookings මුළු මුදල − ඒවායේ Advance − ඒ දවසේ වියදම්. Banquet ඇතුළත් නැහැ.</p>
+<div className="bg-slate-800 p-3 rounded-xl text-center"><p className="text-[11px] text-slate-300">Cash balance</p><p className="text-lg font-bold text-amber-300 mt-1">Rs. {cashTotals.bal.toLocaleString()}</p></div>
+<p className="text-[11px] text-sky-700 bg-sky-50 border border-sky-200 rounded-lg px-2.5 py-1.5">Banquet Bank මුදල් (Advance + Full Paid): <b>Rs. {cashTotals.bqBank.toLocaleString()}</b> — Cash balance එකට ඇතුළත් නැහැ.</p>
+<p className="text-[11px] text-slate-500">Cash = පැමිණි (✅) Bookings − ඒවායේ Advance + Banquet Cash Advance (ලැබුණු දිනයේ) + Banquet Cash Full Paid (Banquet දිනයේ) + Other Income − වියදම්. Apartment ඇතුළත් නැහැ.</p>
 {cashRows.length === 0 ? <div className="bg-white p-6 rounded-xl border text-center text-xs text-slate-500">මෙම මාසය සඳහා දත්ත නැහැ.</div> : cashRows.map(r => (
 <div key={r.date} className="bg-white p-3 rounded-xl border border-slate-200 shadow-sm space-y-1">
 <div className="flex justify-between items-center">
 <p className="text-sm font-bold">{r.date}</p>
 <p className={`text-sm font-bold ${r.bal < 0 ? 'text-rose-700' : 'text-emerald-700'}`}>Rs. {r.bal.toLocaleString()}</p>
 </div>
-<p className="text-[11px] text-slate-600">පැමිණි {r.count} • Rs. {r.arrived.toLocaleString()} − Advance {r.advance.toLocaleString()} − වියදම් {r.exp.toLocaleString()}</p>
+{r.count > 0 && <p className="text-[11px] text-slate-600">පැමිණි {r.count} • Rs. {r.arrived.toLocaleString()} − Advance {r.advance.toLocaleString()}</p>}
+{r.bqAdv > 0 && <p className="text-[11px] text-amber-700">Banquet Cash Advance + Rs. {r.bqAdv.toLocaleString()}</p>}
+{r.bqPaid > 0 && <p className="text-[11px] text-purple-700">Banquet Cash Full Paid + Rs. {r.bqPaid.toLocaleString()}</p>}
+{r.bqBank > 0 && <p className="text-[11px] text-sky-700">Banquet Bank Rs. {r.bqBank.toLocaleString()} (Cash ට නැහැ)</p>}
+{r.incCount > 0 && <p className="text-[11px] text-teal-700">Other Income + Rs. {r.inc.toLocaleString()}</p>}
+{r.exp > 0 && <p className="text-[11px] text-rose-700">වියදම් − Rs. {r.exp.toLocaleString()}</p>}
 </div>
 ))}
 </div>
@@ -1399,14 +1927,67 @@ return (
 <h3 className="text-xs font-bold text-slate-500 uppercase">{formatMonthLabel(bm)} Banquet ලැයිස්තුව</h3>
 <button type="button" onClick={exportBanquets} className="text-xs font-bold bg-purple-700 text-white px-3 py-1.5 rounded-lg"><i className="fa-solid fa-file-csv"></i> Excel</button>
 </div>
-<div className="grid grid-cols-4 gap-2 text-center">
+<div className="grid grid-cols-3 gap-2 text-center">
 <div className="bg-white border border-slate-200 rounded-lg p-2"><p className="text-[10px] text-slate-500">Banquet</p><p className="text-sm font-bold">{bqTotals.n}</p></div>
 <div className="bg-white border border-slate-200 rounded-lg p-2"><p className="text-[10px] text-slate-500">අමුත්තන්</p><p className="text-sm font-bold">{bqTotals.guests}</p></div>
-<div className="bg-white border border-slate-200 rounded-lg p-2"><p className="text-[10px] text-slate-500">මුළු</p><p className="text-xs font-bold text-emerald-700">{bqTotals.total.toLocaleString()}</p></div>
-<div className="bg-white border border-slate-200 rounded-lg p-2"><p className="text-[10px] text-slate-500">Advance</p><p className="text-xs font-bold text-sky-700">{bqTotals.adv.toLocaleString()}</p></div>
+<div className="bg-white border border-slate-200 rounded-lg p-2"><p className="text-[10px] text-slate-500">Price මුළු</p><p className="text-xs font-bold text-emerald-700">{bqTotals.total.toLocaleString()}</p></div>
+<div className="bg-sky-50 border border-sky-200 rounded-lg p-2"><p className="text-[10px] text-sky-700">Bank Advance මුළු</p><p className="text-xs font-bold text-sky-800">{bqTotals.bank.toLocaleString()}</p></div>
+<div className="bg-amber-50 border border-amber-200 rounded-lg p-2"><p className="text-[10px] text-amber-700">Cash Advance මුළු</p><p className="text-xs font-bold text-amber-800">{bqTotals.cash.toLocaleString()}</p></div>
+<div className="bg-white border border-slate-200 rounded-lg p-2"><p className="text-[10px] text-slate-500">ඉතිරි (Full Paid නොවූ)</p><p className="text-xs font-bold text-rose-700">{bqTotals.bal.toLocaleString()}</p></div>
 </div>
 {bqMonthList.length === 0 ? <div className="bg-white p-6 rounded-xl border text-center text-xs text-slate-500">මෙම මාසය සඳහා Banquet නැහැ.</div> : bqMonthList.map(b => renderBanquet(b, b.date < today))}
 </div>
+</div>
+)}
+{tab === 'apartment' && isAdmin && (
+<div className="space-y-4">
+<button type="button" onClick={() => setShowAptForm(!showAptForm)} className="w-full bg-cyan-700 text-white font-bold py-2.5 rounded-xl text-sm">{showAptForm ? 'වසන්න' : '+ අලුත් Apartment Booking එකක්'}</button>
+{showAptForm && (
+<div className={card}>
+<h2 className="text-sm font-bold border-b pb-2 mb-3">අලුත් Apartment Booking</h2>
+<AptForm f={aptForm} set={setAptForm} onSubmit={(e) => { e.preventDefault(); saveApt(aptForm, true); }} submitLabel="Booking එක Save කරන්න" />
+</div>
+)}
+<div className="bg-white p-3 rounded-xl border border-slate-200 shadow-sm flex items-center justify-between gap-2">
+<span className="text-xs font-bold text-slate-600">මාසය:</span>
+<input type="month" value={aptMonth} onChange={e => setAptMonth(e.target.value)} className="text-xs font-bold border border-slate-300 rounded-lg px-2.5 py-1.5" />
+<button type="button" onClick={exportApts} className="text-xs font-bold bg-cyan-700 text-white px-3 py-1.5 rounded-lg"><i className="fa-solid fa-file-csv"></i> Excel</button>
+</div>
+<p className="text-[11px] text-slate-500">මෙහි මුදල් Main Cash / Bookings වලට ඇතුළත් නැහැ. Apartment දෙක වෙන වෙනම ගණන් ගනී.</p>
+<div className="bg-white border border-slate-200 rounded-xl p-3 space-y-1.5">
+<h3 className="text-xs font-bold text-slate-600 uppercase">📅 {formatMonthLabel(am)} දින පිළිවෙලට (1 – {aptDays.length})</h3>
+{aptDays.map(d => (
+<div key={d.iso} className={`border rounded-lg p-1.5 ${d.iso === today ? 'border-emerald-400 bg-emerald-50/60' : 'border-slate-200'}`}>
+<p className="text-[11px] font-bold text-slate-700 mb-1">{d.day} <span className="font-normal text-slate-400">{d.wd} • {d.iso}</span></p>
+<div className="grid grid-cols-2 gap-1">
+{d.per.map(p => {
+const busy = p.ins.length + p.outs.length + p.stay.length > 0;
+const cls = p.name === APARTMENTS[0] ? 'bg-cyan-50 border-cyan-200 text-cyan-900' : 'bg-indigo-50 border-indigo-200 text-indigo-900';
+return (
+<div key={p.name} className={`rounded border px-1.5 py-1 text-[10px] leading-tight ${busy ? cls : 'bg-white border-slate-100 text-slate-300'}`}>
+<p className="font-bold">{p.name}</p>
+{!busy && <p>නිදහස්</p>}
+{p.outs.map(a => <p key={'o' + a.id}>◀ {a.guest} • out {a.checkOutTime}</p>)}
+{p.ins.map(a => <p key={'i' + a.id}>{a.checkOutDate === d.iso ? '▶◀' : '▶'} {a.guest} • in {a.checkInTime}</p>)}
+{p.stay.map(a => <p key={'s' + a.id}>● {a.guest}</p>)}
+</div>);
+})}
+</div>
+</div>
+))}
+<p className="text-[10px] text-slate-400">▶ Check-in • ◀ Check-out • ● ඉන්නවා • නොපැමිණි ලකුණු කළ ඒවා මෙහි නැහැ.</p>
+</div>
+{APARTMENTS.map(name => { const s = aptStats(name); return (
+<div key={name} className="border border-cyan-200 rounded-xl p-3 space-y-2.5 bg-cyan-50/40">
+<h3 className="text-sm font-bold text-cyan-900">🏢 {name} <span className="text-xs font-normal text-slate-500">• {formatMonthLabel(aptMonth)} • Bookings {s.n}</span></h3>
+<div className="grid grid-cols-2 gap-2">
+<div className="bg-white border border-slate-200 rounded-lg p-2 text-center"><p className="text-[10px] text-slate-500">මුළු</p><p className="text-xs font-bold text-slate-800">Rs. {s.total.toLocaleString()}</p></div>
+<div className="bg-white border border-slate-200 rounded-lg p-2 text-center"><p className="text-[10px] text-slate-500">Advance</p><p className="text-xs font-bold text-sky-700">Rs. {s.adv.toLocaleString()}</p></div>
+<div className="bg-white border border-slate-200 rounded-lg p-2 text-center"><p className="text-[10px] text-slate-500">පැමිණි</p><p className="text-xs font-bold text-emerald-700">Rs. {s.arr.toLocaleString()}</p></div>
+<div className="bg-white border border-slate-200 rounded-lg p-2 text-center"><p className="text-[10px] text-slate-500">නොපැමිණි</p><p className="text-xs font-bold text-rose-700">Rs. {s.not.toLocaleString()}</p></div>
+</div>
+{s.list.length === 0 ? <p className="text-xs text-slate-500 text-center py-3">මෙම මාසය සඳහා Bookings නැහැ.</p> : <div className="space-y-2.5">{s.list.map(renderAptCard)}</div>}
+</div>); })}
 </div>
 )}
 {tab === 'rooms' && isAdmin && (
@@ -1435,10 +2016,33 @@ return (
 <div><Lbl t="Room අංක (කොමාවෙන් වෙන් කරන්න)" /><input type="text" required placeholder="උදා: 301, 302, 303" value={newRoomTotal} onChange={e => setNewRoomTotal(e.target.value)} className={inp} /></div>
 <button type="submit" className="w-full bg-emerald-700 text-white font-bold py-2.5 rounded-xl text-sm">Room වර්ගය Add කරන්න</button>
 </form>
-<div className={card}>
-<h2 className="text-sm font-bold mb-2">Backup</h2>
-<p className="text-xs text-slate-500 mb-3">සියලු දත්ත file එකක් විදියට phone එකට බාගන්න.</p>
+<div className={card + ' space-y-3'}>
+<h2 className="text-sm font-bold">Backup</h2>
+<p className="text-xs text-slate-500">සියලු දත්ත file එකක් විදියට phone එකට බාගන්න.</p>
 <button type="button" onClick={fullBackup} className="w-full bg-slate-800 text-white font-bold py-2.5 rounded-xl text-sm"><i className="fa-solid fa-download"></i> සම්පූර්ණ Backup බාගන්න</button>
+{isOwner && (
+<div className="border-t pt-3 space-y-2">
+<p className="text-xs font-bold text-slate-700">Backup file එකකින් Restore (Owner)</p>
+<input type="file" accept=".json,application/json" onChange={e => {
+const f = e.target.files && e.target.files[0]; if (!f) return;
+const rd = new FileReader();
+rd.onload = () => { try { const d = JSON.parse(rd.result); if (confirm(`Bookings ${(d.bookings || []).length}, වියදම් ${(d.expenses || []).length}, Apartment ${(d.apartments || []).length}, Other income ${(d.otherIncome || []).length}. මේ file එකෙන් සියල්ල Restore කරන්නද? (දැනට ඇති data ආදේශ වේ)`)) restoreData(d); } catch (err) { alert('මෙම file එක කියවිය නොහැක.'); } e.target.value = ''; };
+rd.readAsText(f);
+}} className="text-xs w-full" />
+</div>
+)}
+<div className="border-t pt-3 space-y-2">
+<p className="text-xs font-bold text-slate-700">මෙම phone එකේ ස්වයංක්‍රීය Backups (අන්තිම 7)</p>
+{readSnaps().length === 0 ? <p className="text-[11px] text-slate-500">තවම නැහැ. App එක Live වුණාම දවසකට වරක් සේව් වෙනවා.</p> : readSnaps().map(s => (
+<div key={s.day} className="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5">
+<span className="text-xs"><b>{s.day}</b> • records {s.n}{s.low ? ' ⚠️ අඩු' : ''}</span>
+<span className="flex gap-1.5">
+<button type="button" onClick={() => downloadJSON(`green-stay-snap-${s.day}.json`, s.data)} className="text-[11px] font-semibold px-2 py-1 rounded bg-slate-800 text-white">බාගන්න</button>
+{isOwner && <button type="button" onClick={() => { if (confirm(`${s.day} backup එකෙන් Restore කරන්නද? (දැනට ඇති data ආදේශ වේ)`)) restoreData(s.data); }} className="text-[11px] font-semibold px-2 py-1 rounded bg-amber-500 text-slate-900">Restore</button>}
+</span>
+</div>
+))}
+</div>
 </div>
 </div>
 )}
@@ -1484,12 +2088,24 @@ return (
 <ExpenseForm f={editingExpense} set={setEditingExpense} onSubmit={(e) => { e.preventDefault(); saveExpense(editingExpense, false); }} onCancel={() => setEditingExpense(null)} submitLabel="Save Changes" />
 </Modal>
 )}
+{editingIncome && isAdmin && (
+<Modal>
+<h3 className="text-sm font-bold border-b pb-2 mb-3">ආදායම Edit කරන්න</h3>
+{incomeFormJsx(editingIncome, setEditingIncome, (e) => { e.preventDefault(); saveIncome(editingIncome, false); }, () => setEditingIncome(null), 'Save Changes')}
+</Modal>
+)}
+{editingApt && isAdmin && (
+<Modal>
+<h3 className="text-sm font-bold border-b pb-2 mb-3">Apartment Booking Edit කරන්න</h3>
+<AptForm f={editingApt} set={setEditingApt} onSubmit={(e) => { e.preventDefault(); saveApt(editingApt, false); }} onCancel={() => setEditingApt(null)} submitLabel="Save Changes" />
+</Modal>
+)}
 {reqTarget && role === 'admin' && (
 <Modal>
 <form onSubmit={submitChangeReq} className="space-y-3">
-<h3 className="text-sm font-bold border-b pb-2">Owner වෙත {reqTarget.kind === 'delete' ? 'Delete' : 'Edit'} Request යවන්න</h3>
+<h3 className="text-sm font-bold border-b pb-2">Owner වෙත {reqTarget.kind === 'delete' ? 'Delete' : reqTarget.kind === 'status' ? 'Status අගුල ඇරීමේ' : 'Edit'} Request යවන්න</h3>
 <p className="text-xs text-slate-600">{reqTarget.label}</p>
-<div><Lbl t={reqTarget.kind === 'delete' ? 'Delete කිරීමට හේතුව' : 'වෙනස් කළ යුතු දේ (උදා: මුදල 3500 විය යුතුයි)'} /><textarea rows="2" value={reqReason} onChange={e => setReqReason(e.target.value)} className={inp}></textarea></div>
+<div><Lbl t={reqTarget.kind === 'delete' ? 'Delete කිරීමට හේතුව' : reqTarget.kind === 'status' ? 'වෙනස් කිරීමට හේතුව' : 'වෙනස් කළ යුතු දේ (උදා: මුදල 3500 විය යුතුයි)'} /><textarea rows="2" value={reqReason} onChange={e => setReqReason(e.target.value)} className={inp}></textarea></div>
 <div className="flex gap-2">
 <button type="button" onClick={() => setReqTarget(null)} className="flex-1 py-2 rounded-xl border border-slate-300 text-xs font-semibold">Cancel</button>
 <button type="submit" className="flex-1 py-2 rounded-xl bg-amber-500 text-slate-900 text-xs font-bold">Request යවන්න</button>
