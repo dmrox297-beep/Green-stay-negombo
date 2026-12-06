@@ -467,6 +467,7 @@ const [bookings, setBookings] = useState(() => { const l = load('gs_bookings_v4'
 const [deleteRequests, setDeleteRequests] = useState(() => load('gs_delete_requests_v1', []));
 const [expenses, setExpenses] = useState(() => load('gs_expenses_v1', []));
 const [expensePresets, setExpensePresets] = useState(() => load('gs_expense_presets_v1', []));
+const [hiddenExpensePresets, setHiddenExpensePresets] = useState(() => load('gs_hidden_expense_presets_v1', []));
 const [staff, setStaff] = useState(() => load('gs_staff_v1', []));
 const [attendance, setAttendance] = useState(() => load('gs_attendance_v1', []));
 const [leaves, setLeaves] = useState(() => load('gs_leaves_v1', []));
@@ -476,8 +477,9 @@ const [cleaning, setCleaning] = useState(() => load('gs_cleaning_v1', []));
 const [apartments, setApartments] = useState(() => load('gs_apartments_v1', []));
 const [otherIncome, setOtherIncome] = useState(() => load('gs_other_income_v1', []));
 const [incomeSources, setIncomeSources] = useState(() => load('gs_income_sources_v1', []));
+const [hiddenIncomeSources, setHiddenIncomeSources] = useState(() => load('gs_hidden_income_sources_v1', []));
 const dataRef = useRef({});
-dataRef.current = { bookings, expenses, expensePresets, deleteRequests, roomConfig, staff, attendance, leaves, changeRequests, banquets, cleaning, apartments, otherIncome, incomeSources };
+dataRef.current = { bookings, expenses, expensePresets, hiddenExpensePresets, deleteRequests, roomConfig, staff, attendance, leaves, changeRequests, banquets, cleaning, apartments, otherIncome, incomeSources, hiddenIncomeSources };
 const roomKeys = Object.keys(roomConfig);
 const defaultRoomKey = roomKeys[0] || 'Double';
 const [newRoomName, setNewRoomName] = useState('');
@@ -506,6 +508,7 @@ useEffect(() => { localStorage.setItem('gs_bookings_v4', JSON.stringify(bookings
 useEffect(() => { localStorage.setItem('gs_delete_requests_v1', JSON.stringify(deleteRequests)); }, [deleteRequests]);
 useEffect(() => { localStorage.setItem('gs_expenses_v1', JSON.stringify(expenses)); }, [expenses]);
 useEffect(() => { localStorage.setItem('gs_expense_presets_v1', JSON.stringify(expensePresets)); }, [expensePresets]);
+useEffect(() => { localStorage.setItem('gs_hidden_expense_presets_v1', JSON.stringify(hiddenExpensePresets)); }, [hiddenExpensePresets]);
 useEffect(() => { localStorage.setItem('gs_staff_v1', JSON.stringify(staff)); }, [staff]);
 useEffect(() => { localStorage.setItem('gs_attendance_v1', JSON.stringify(attendance)); }, [attendance]);
 useEffect(() => { localStorage.setItem('gs_leaves_v1', JSON.stringify(leaves)); }, [leaves]);
@@ -515,6 +518,7 @@ useEffect(() => { localStorage.setItem('gs_cleaning_v1', JSON.stringify(cleaning
 useEffect(() => { localStorage.setItem('gs_apartments_v1', JSON.stringify(apartments)); }, [apartments]);
 useEffect(() => { localStorage.setItem('gs_other_income_v1', JSON.stringify(otherIncome)); }, [otherIncome]);
 useEffect(() => { localStorage.setItem('gs_income_sources_v1', JSON.stringify(incomeSources)); }, [incomeSources]);
+useEffect(() => { localStorage.setItem('gs_hidden_income_sources_v1', JSON.stringify(hiddenIncomeSources)); }, [hiddenIncomeSources]);
 const write = useCallback(async (path, data) => {
 if (!BASE) return true;
 verRef.current++;
@@ -533,6 +537,7 @@ const same = (a, c) => JSON.stringify(a) === JSON.stringify(c);
 setBookings(p => same(p, P.bookings) ? p : P.bookings);
 setExpenses(p => same(p, P.expenses) ? p : P.expenses);
 setExpensePresets(p => same(p, P.expensePresets) ? p : P.expensePresets);
+setHiddenExpensePresets(p => same(p, P.hiddenExpensePresets) ? p : P.hiddenExpensePresets);
 setDeleteRequests(p => same(p, P.deleteRequests) ? p : P.deleteRequests);
 setStaff(p => same(p, P.staff) ? p : P.staff);
 setAttendance(p => same(p, P.attendance) ? p : P.attendance);
@@ -543,6 +548,7 @@ setCleaning(p => same(p, P.cleaning) ? p : P.cleaning);
 setApartments(p => same(p, P.apartments) ? p : P.apartments);
 setOtherIncome(p => same(p, P.otherIncome) ? p : P.otherIncome);
 setIncomeSources(p => same(p, P.incomeSources) ? p : P.incomeSources);
+setHiddenIncomeSources(p => same(p, P.hiddenIncomeSources) ? p : P.hiddenIncomeSources);
 setRoomConfig(p => same(p, P.roomConfig) ? p : P.roomConfig);
 }, []);
 const pull = useCallback(async () => {
@@ -558,7 +564,7 @@ if (!res.ok) throw new Error('net');
 const data = await res.json();
 if (verRef.current !== v || queue.length) return null;
 const parts = {};
-['bookings', 'expenses', 'expensePresets', 'deleteRequests', 'staff', 'attendance', 'leaves', 'changeRequests', 'banquets', 'cleaning', 'apartments', 'otherIncome', 'incomeSources'].forEach(k => { parts[k] = toArray(data?.[k], k); });
+['bookings', 'expenses', 'expensePresets', 'hiddenExpensePresets', 'deleteRequests', 'staff', 'attendance', 'leaves', 'changeRequests', 'banquets', 'cleaning', 'apartments', 'otherIncome', 'incomeSources', 'hiddenIncomeSources'].forEach(k => { parts[k] = toArray(data?.[k], k); });
 const P = {};
 Object.keys(parts).forEach(k => { P[k] = parts[k].list; });
 P.bookings = P.bookings.map(x => ({ ...x, source: normalizeSource(x.source), bank: bookingBank(x) }));
@@ -589,10 +595,10 @@ return () => { clearInterval(id); document.removeEventListener('visibilitychange
 useEffect(() => {
 if (!isAdmin && ['add', 'bookings', 'banquet', 'apartment', 'income', 'cash', 'expenses', 'staff', 'rooms'].includes(tab)) setTab('dashboard');
 }, [isAdmin, tab]);
-const COLS = ['bookings', 'expenses', 'expensePresets', 'deleteRequests', 'staff', 'attendance', 'leaves', 'changeRequests', 'banquets', 'cleaning', 'apartments', 'otherIncome', 'incomeSources'];
+const COLS = ['bookings', 'expenses', 'expensePresets', 'hiddenExpensePresets', 'deleteRequests', 'staff', 'attendance', 'leaves', 'changeRequests', 'banquets', 'cleaning', 'apartments', 'otherIncome', 'incomeSources', 'hiddenIncomeSources'];
 const restoreData = async (d) => {
 if (!isOwner) return alert('Restore කළ හැක්කේ Owner ට පමණි.');
-const setters = { bookings: setBookings, expenses: setExpenses, expensePresets: setExpensePresets, deleteRequests: setDeleteRequests, staff: setStaff, attendance: setAttendance, leaves: setLeaves, changeRequests: setChangeRequests, banquets: setBanquets, cleaning: setCleaning, apartments: setApartments, otherIncome: setOtherIncome, incomeSources: setIncomeSources };
+const setters = { bookings: setBookings, expenses: setExpenses, expensePresets: setExpensePresets, hiddenExpensePresets: setHiddenExpensePresets, deleteRequests: setDeleteRequests, staff: setStaff, attendance: setAttendance, leaves: setLeaves, changeRequests: setChangeRequests, banquets: setBanquets, cleaning: setCleaning, apartments: setApartments, otherIncome: setOtherIncome, incomeSources: setIncomeSources, hiddenIncomeSources: setHiddenIncomeSources };
 verRef.current++;
 for (const c of COLS) {
 const list = Array.isArray(d[c]) ? d[c] : [];
@@ -739,24 +745,41 @@ if (!isOwner) return;
 setDeleteRequests(p => p.filter(r => String(r.id) !== String(rid)));
 await write(`deleteRequests/${rid}`, null);
 };
-const allExpensePresets = useMemo(() => [...new Set([...DEFAULT_EXPENSE_PRESETS, ...expensePresets.map(x => x.name).filter(Boolean)])], [expensePresets]);
+const hiddenPresetNames = useMemo(() => new Set(hiddenExpensePresets.map(x => String(x.name || '').toLowerCase())), [hiddenExpensePresets]);
+const allExpensePresets = useMemo(() => [...new Set([...DEFAULT_EXPENSE_PRESETS, ...expensePresets.map(x => x.name).filter(Boolean)])]
+.filter(name => !hiddenPresetNames.has(name.toLowerCase())), [expensePresets, hiddenPresetNames]);
 const addExpensePreset = async (e) => {
 e.preventDefault();
 const name = newExpensePreset.trim();
 if (!isAdmin || !name) return;
 if (allExpensePresets.some(p => p.toLowerCase() === name.toLowerCase())) return alert('මෙම වියදම් වර්ගය දැනටමත් ඇත.');
+const hid = hiddenExpensePresets.find(x => String(x.name || '').toLowerCase() === name.toLowerCase());
+if (hid) {
+setHiddenExpensePresets(p => p.filter(x => String(x.id) !== String(hid.id)));
+await write(`hiddenExpensePresets/${hid.id}`, null);
+}
+if (!expensePresets.some(x => String(x.name || '').toLowerCase() === name.toLowerCase()) && !DEFAULT_EXPENSE_PRESETS.some(x => x.toLowerCase() === name.toLowerCase())) {
 const rec = { id: Date.now(), name };
 setExpensePresets(p => [...p, rec]);
+await write(`expensePresets/${rec.id}`, rec);
+}
 setNewExpensePreset('');
 setExpForm(f => ({ ...f, title: name, custom: false }));
-await write(`expensePresets/${rec.id}`, rec);
 };
-const removeExpensePreset = async (rec) => {
-if (!isAdmin || !rec) return;
-if (!confirm(`"${rec.name}" permanent වියදම් වර්ගය ඉවත් කරන්නද? (පැරණි වියදම් සටහන් මැකෙන්නේ නැහැ)`)) return;
-setExpensePresets(p => p.filter(x => String(x.id) !== String(rec.id)));
-if (expForm.title === rec.name) setExpForm(f => ({ ...f, title: '', custom: false }));
-await write(`expensePresets/${rec.id}`, null);
+const removeExpensePreset = async (name) => {
+if (!isAdmin || !name) return;
+if (!confirm(`"${name}" වියදම් වර්ගය ඉවත් කරන්නද? (පැරණි වියදම් සටහන් මැකෙන්නේ නැහැ)`)) return;
+const customRec = expensePresets.find(x => x.name === name);
+if (customRec) {
+setExpensePresets(p => p.filter(x => String(x.id) !== String(customRec.id)));
+await write(`expensePresets/${customRec.id}`, null);
+}
+if (!hiddenExpensePresets.some(x => String(x.name || '').toLowerCase() === name.toLowerCase())) {
+const hRec = { id: Date.now() + 1, name };
+setHiddenExpensePresets(p => [...p, hRec]);
+await write(`hiddenExpensePresets/${hRec.id}`, hRec);
+}
+if (expForm.title === name) setExpForm(f => ({ ...f, title: '', custom: false }));
 };
 const saveExpense = async (f, isNew) => {
 if (!isAdmin) return;
@@ -1236,7 +1259,9 @@ if (t.status === 'not_arrived' && status !== 'not_arrived') { const c = findAptC
 setApartments(apartments.map(a => String(a.id) === String(id) ? u : a));
 await write(`apartments/${id}`, u);
 };
-const sourceNames = [...new Set([...DEFAULT_SOURCES, ...incomeSources.map(s => s.name), ...otherIncome.map(x => x.source).filter(Boolean)])];
+const hiddenSourceNames = useMemo(() => new Set(hiddenIncomeSources.map(x => String(x.name || '').toLowerCase())), [hiddenIncomeSources]);
+const sourceNames = useMemo(() => [...new Set([...DEFAULT_SOURCES, ...incomeSources.map(s => s.name), ...otherIncome.map(x => x.source).filter(Boolean)])]
+.filter(name => !hiddenSourceNames.has(name.toLowerCase())), [incomeSources, otherIncome, hiddenSourceNames]);
 const im = incMonth || currentMonthISO();
 const incomeMonthList = otherIncome.filter(x => x.date && x.date.startsWith(im));
 const incomeTotal = sumBy(incomeMonthList, x => x.amount);
@@ -1266,16 +1291,32 @@ e.preventDefault();
 const name = newSource.trim();
 if (!isAdmin || !name) return;
 if (sourceNames.some(s => s.toLowerCase() === name.toLowerCase())) return alert('මෙම මූලාශ්‍රය දැනටමත් ඇත.');
+const hid = hiddenIncomeSources.find(x => String(x.name || '').toLowerCase() === name.toLowerCase());
+if (hid) {
+setHiddenIncomeSources(p => p.filter(x => String(x.id) !== String(hid.id)));
+await write(`hiddenIncomeSources/${hid.id}`, null);
+}
+if (!incomeSources.some(x => String(x.name || '').toLowerCase() === name.toLowerCase()) && !DEFAULT_SOURCES.some(x => x.toLowerCase() === name.toLowerCase())) {
 const rec = { id: Date.now(), name };
-setIncomeSources(p => [...p, rec]); setNewSource('');
-setIncForm(f => ({ ...f, source: name }));
+setIncomeSources(p => [...p, rec]);
 await write(`incomeSources/${rec.id}`, rec);
+}
+setNewSource('');
+setIncForm(f => ({ ...f, source: name }));
 };
-const removeSource = async (s) => {
-if (!isAdmin || !confirm(`"${s.name}" මූලාශ්‍රය ලැයිස්තුවෙන් ඉවත් කරන්නද? (ඒ සඳහා පැරණි ආදායම් සටහන් ඇත්නම් ඒවා මැකෙන්නේ නැහැ)`)) return;
-setIncomeSources(p => p.filter(x => x.id !== s.id));
-if (incForm.source === s.name) setIncForm(f => ({ ...f, source: DEFAULT_SOURCES[0] }));
-await write(`incomeSources/${s.id}`, null);
+const removeSource = async (name) => {
+if (!isAdmin || !name || !confirm(`"${name}" මූලාශ්‍රය ලැයිස්තුවෙන් ඉවත් කරන්නද? (පැරණි ආදායම් සටහන් මැකෙන්නේ නැහැ)`)) return;
+const customRec = incomeSources.find(x => x.name === name);
+if (customRec) {
+setIncomeSources(p => p.filter(x => String(x.id) !== String(customRec.id)));
+await write(`incomeSources/${customRec.id}`, null);
+}
+if (!hiddenIncomeSources.some(x => String(x.name || '').toLowerCase() === name.toLowerCase())) {
+const hRec = { id: Date.now() + 1, name };
+setHiddenIncomeSources(p => [...p, hRec]);
+await write(`hiddenIncomeSources/${hRec.id}`, hRec);
+}
+if (incForm.source === name) setIncForm(f => ({ ...f, source: sourceNames.find(x => x !== name) || '' }));
 };
 const incomeFormJsx = (f, set, onSubmit, onCancel, label) => (
 <form onSubmit={onSubmit} className="space-y-3">
@@ -1431,7 +1472,7 @@ adv: sum(monthlyBookings, bookingBank),
 bySource
 };
 }, [monthlyBookings]);
-const monthlyExpenses = useMemo(() => expenses.filter(x => x.date && x.date.startsWith(expenseMonth)).sort((a, b) => b.date.localeCompare(a.date)), [expenses, expenseMonth]);
+const monthlyExpenses = useMemo(() => expenses.filter(x => x.date && x.date.startsWith(expenseMonth)).sort((a, b) => a.date.localeCompare(b.date)), [expenses, expenseMonth]);
 const expenseTotal = sum(monthlyExpenses, x => x.amount);
 const changeMonth = (d) => {
 let m = calMonth + d, y = calYear;
@@ -1447,7 +1488,7 @@ return [b.date, b.guest, formatBookingRoomsText(b), renderPackageText(b), normal
 })
 ]);
 const exportExpenses = () => downloadCSV(`expenses-${expenseMonth}.csv`, [['Date', 'Title', 'Amount', 'Note'], ...monthlyExpenses.map(x => [x.date, x.title, x.amount, x.note || ''])]);
-const fullBackup = () => downloadJSON(`green-stay-backup-${today}.json`, { bookings, expenses, expensePresets, deleteRequests, roomConfig, staff, attendance, leaves, changeRequests, banquets, cleaning, apartments, otherIncome, incomeSources });
+const fullBackup = () => downloadJSON(`green-stay-backup-${today}.json`, { bookings, expenses, expensePresets, hiddenExpensePresets, deleteRequests, roomConfig, staff, attendance, leaves, changeRequests, banquets, cleaning, apartments, otherIncome, incomeSources, hiddenIncomeSources });
 const lockBtn = (col, rec, label) => (
 <button type="button" onClick={() => { setReqTarget({ kind: 'status', col, rec, label }); setReqReason(''); }} className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-300">🔒 Status Change Request</button>
 );
@@ -1745,25 +1786,20 @@ return (
 <form onSubmit={addExpensePreset} className={card + ' space-y-2'}>
 <h2 className="text-sm font-bold border-b pb-2">Permanent වියදම් වර්ග (Add / Delete)</h2>
 <div className="flex flex-wrap gap-1.5">
-{allExpensePresets.map(p => {
-const customRec = expensePresets.find(x => x.name === p);
-return (
+{allExpensePresets.map(p => (
 <span key={p} className="pl-2.5 pr-1.5 py-1 rounded-lg text-xs font-bold border bg-rose-50 text-rose-800 border-rose-200 flex items-center gap-1.5">
 {p}
-{customRec && (
-<button type="button" title="Delete" onClick={() => removeExpensePreset(customRec)} className="text-rose-700 hover:text-rose-950">
+<button type="button" title="Delete" onClick={() => removeExpensePreset(p)} className="text-rose-700 hover:text-rose-950">
 <i className="fa-solid fa-xmark text-[10px]"></i>
 </button>
-)}
 </span>
-);
-})}
+))}
 </div>
 <div className="flex gap-2">
 <input type="text" placeholder="අලුත් Permanent වියදම් වර්ගයක් (උදා: Gas)" value={newExpensePreset} onChange={e => setNewExpensePreset(e.target.value)} className={inp} />
 <button type="submit" className="bg-rose-600 text-white px-3 rounded-lg text-xs font-bold shrink-0">Add</button>
 </div>
-<p className="text-[11px] text-slate-500">අලුතින් Add කළ වියදම් වර්ග වල ✕ ඔබා Delete කළ හැක.</p>
+<p className="text-[11px] text-slate-500">ඕනෑම වියදම් වර්ගයක ✕ ඔබා Delete කළ හැක.</p>
 </form>
 <div className="bg-white p-3 rounded-xl border border-slate-200 shadow-sm flex items-center justify-between gap-2">
 <span className="text-xs font-bold text-slate-600">මාසය:</span>
@@ -1976,15 +2012,15 @@ return (
 <form onSubmit={addSource} className={card + ' space-y-2'}>
 <h2 className="text-sm font-bold border-b pb-2">ආදායම් මූලාශ්‍ර (Add / Delete)</h2>
 <div className="flex flex-wrap gap-1.5">
-{sourceNames.map(s => { const rec = incomeSources.find(x => x.name === s); return (
+{sourceNames.map(s => (
 <span key={s} className="pl-2.5 pr-1.5 py-1 rounded-lg text-xs font-bold border bg-teal-50 text-teal-800 border-teal-200 flex items-center gap-1.5">{s}
-{rec && isAdmin && <button type="button" title="Delete" onClick={() => removeSource(rec)}><i className="fa-solid fa-xmark text-[10px]"></i></button>}</span>); })}
+{isAdmin && <button type="button" title="Delete" onClick={() => removeSource(s)}><i className="fa-solid fa-xmark text-[10px]"></i></button>}</span>))}
 </div>
 <div className="flex gap-2">
 <input type="text" placeholder="අලුත් Source එකක් (උදා: Event)" value={newSource} onChange={e => setNewSource(e.target.value)} className={inp} />
 <button type="submit" className="bg-teal-700 text-white px-3 rounded-lg text-xs font-bold">Add</button>
 </div>
-<p className="text-[11px] text-slate-500">අලුතින් Add කළ Sources වල ✕ ඔබා Delete කළ හැක.</p>
+<p className="text-[11px] text-slate-500">ඕනෑම Source එකක ✕ ඔබා Delete කළ හැක.</p>
 </form>
 <div className="bg-white p-3 rounded-xl border border-slate-200 shadow-sm flex items-center justify-between gap-2">
 <span className="text-xs font-bold text-slate-600">මාසය:</span>
