@@ -253,14 +253,46 @@ const Modal = ({ children }) => (
 </div>
 );
 const localISO = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
-const bqBank = (b) => (b.bankAdv != null && b.bankAdv !== '') ? (Number(b.bankAdv) || 0) : 0;
-const bqCash = (b) => (b.cashAdv != null && b.cashAdv !== '') ? (Number(b.cashAdv) || 0) : (b.bankAdv != null ? 0 : (Number(b.advance) || 0));
-const bqBal = (b) => Math.max(0, (Number(b.total) || 0) - bqBank(b) - bqCash(b));
-const bqAdvDate = (b) => b.advDate || (b.createdAt ? localISO(b.createdAt) : (b.date || ''));
-const normBq = (b) => ({ ...b, bankAdv: bqBank(b), cashAdv: bqCash(b), advDate: bqAdvDate(b) });
-const emptyBq = () => ({ name: '', partyType: PARTY_TYPES[0], guests: '', total: '', bankAdv: '', cashAdv: '', advDate: todayISO(), phone: '', address: '', date: todayISO(), fromTime: '', toTime: '', note: '' });
+
+// Banquet installment payment helpers
+const getBqPayments = (b) => {
+if (!b) return [];
+if (Array.isArray(b.payments) && b.payments.length > 0) {
+return b.payments.map((p, idx) => ({
+id: p.id || `p_${idx}_${p.date || ''}`,
+kind: p.kind === 'full' ? 'full' : 'advance', // 'advance' | 'full'
+method: p.method === 'bank' ? 'bank' : 'cash', // 'cash' | 'bank'
+amount: Number(p.amount) || 0,
+date: p.date || b.date || todayISO(),
+note: p.note || ''
+})).filter(p => p.amount > 0);
+}
+const list = [];
+const bankAdv = Number(b.bankAdv) || 0;
+const cashAdv = Number(b.cashAdv) || 0;
+const advDate = b.advDate || (b.createdAt ? localISO(b.createdAt) : (b.date || todayISO()));
+if (bankAdv > 0) list.push({ id: `leg_badv_${b.id || 'x'}`, kind: 'advance', method: 'bank', amount: bankAdv, date: advDate, note: 'Advance' });
+if (cashAdv > 0) list.push({ id: `leg_cadv_${b.id || 'x'}`, kind: 'advance', method: 'cash', amount: cashAdv, date: advDate, note: 'Advance' });
+if (b.paid && (Number(b.paid.amount) > 0 || (Number(b.total) - bankAdv - cashAdv) > 0)) {
+const paidAmt = Number(b.paid.amount) || Math.max(0, (Number(b.total) || 0) - bankAdv - cashAdv);
+list.push({ id: `leg_paid_${b.id || 'x'}`, kind: 'full', method: b.paid.method === 'bank' ? 'bank' : 'cash', amount: paidAmt, date: b.paid.date || b.date || todayISO(), note: 'Full payment' });
+}
+return list;
+};
+const bqPaidTotal = (b) => getBqPayments(b).reduce((s, p) => s + (Number(p.amount) || 0), 0);
+const bqBankTotal = (b) => getBqPayments(b).filter(p => p.method === 'bank').reduce((s, p) => s + (Number(p.amount) || 0), 0);
+const bqCashTotal = (b) => getBqPayments(b).filter(p => p.method === 'cash').reduce((s, p) => s + (Number(p.amount) || 0), 0);
+const bqBal = (b) => Math.max(0, (Number(b?.total) || 0) - bqPaidTotal(b));
+const isBqFullyPaid = (b) => (Number(b?.total) || 0) > 0 && bqBal(b) === 0;
+const normBq = (b) => ({ ...b, payments: getBqPayments(b) });
+const emptyBq = () => ({
+name: '', partyType: PARTY_TYPES[0], guests: '', total: '',
+initPayAmt: '', initPayMethod: 'cash', initPayDate: todayISO(), initPayKind: 'advance',
+payments: [], phone: '', address: '', date: todayISO(), fromTime: '', toTime: '', note: ''
+});
+
 const emptyApt = () => { const d = new Date(); d.setDate(d.getDate() + 1); const tm = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-return { apt: APARTMENTS[0], guest: '', price: '', advance: '', source: 'Nirmal', notes: '', checkInDate: todayISO(), checkInTime: '14:00', checkOutDate: tm, checkOutTime: '11:00' }; };
+return { apt: APARTMENTS[0], guest: '', payMode: 'price', price: '', alreadyPaidUsd: '', source: 'Nirmal', notes: '', checkInDate: todayISO(), checkInTime: '14:00', checkOutDate: tm, checkOutTime: '11:00' }; };
 const emptyBooking = (roomKey) => ({
 guest: '', price: '', bank: '', advance: '', source: 'Nirmal', notes: '',
 roomSelections: [{ roomType: roomKey, qty: 1 }], type: 'Day Out',
@@ -375,10 +407,36 @@ return (
 </form>
 );
 }
-function BanquetForm({ f, set, onSubmit, onCancel, submitLabel }) {
+function BanquetForm({ f, set, onSubmit, onCancel, submitLabel, isNew = false }) {
 const upd = (k, v) => set({ ...f, [k]: v });
 const choice = PARTY_TYPES.includes(f.partyType) ? f.partyType : '__custom';
-const bal = Math.max(0, (Number(f.total) || 0) - (Number(f.bankAdv) || 0) - (Number(f.cashAdv) || 0));
+const existingPayments = Array.isArray(f.payments) ? f.payments : [];
+const initAmt = isNew ? (Number(f.initPayAmt) || 0) : 0;
+const paidSoFar = existingPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0) + initAmt;
+const bal = Math.max(0, (Number(f.total) || 0) - paidSoFar);
+const [addAmt, setAddAmt] = useState('');
+const [addMethod, setAddMethod] = useState('cash');
+const [addDate, setAddDate] = useState(todayISO());
+const [addKind, setAddKind] = useState('advance');
+const handleAddPayment = () => {
+const amt = Number(addAmt) || 0;
+if (amt <= 0) return alert('මුදල ඇතුළත් කරන්න.');
+if (!addDate) return alert('දිනය තෝරන්න.');
+const currentPaid = existingPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+if (currentPaid + amt > (Number(f.total) || 0)) return alert('මුළු ගෙවීම් මුදල Banquet Price එකට වඩා වැඩියි.');
+const next = [...existingPayments, {
+id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+kind: addKind,
+method: addMethod,
+amount: amt,
+date: addDate
+}];
+set({ ...f, payments: next });
+setAddAmt('');
+};
+const removePaymentEntry = (pid) => {
+set({ ...f, payments: existingPayments.filter(p => p.id !== pid) });
+};
 return (
 <form onSubmit={onSubmit} className="space-y-3">
 <div><Lbl t="නම" /><input type="text" required value={f.name} onChange={e => upd('name', e.target.value)} className={inp} /></div>
@@ -391,16 +449,54 @@ return (
 <div><Lbl t="අමුත්තන්" /><input type="number" min="0" value={f.guests} onChange={e => upd('guests', e.target.value)} className={inp} /></div>
 <div><Lbl t="Price (මුළු මුදල)" /><input type="number" required min="0" value={f.total} onChange={e => upd('total', e.target.value)} className={inp} /></div>
 </div>
+{isNew && (
+<div className="bg-purple-50/70 border border-purple-200 rounded-xl p-2.5 space-y-2">
+<p className="text-xs font-bold text-purple-900">පළමු Advance / Payment (අනිවාර්ය නැහැ — පසුවත් දින කීපයකින් එකතු කළ හැක)</p>
 <div className="grid grid-cols-2 gap-2">
-<div><Lbl t="Bank Advance" /><input type="number" min="0" value={f.bankAdv ?? ''} onChange={e => upd('bankAdv', e.target.value)} className={inp} /></div>
-<div><Lbl t="Cash Advance" /><input type="number" min="0" value={f.cashAdv ?? ''} onChange={e => upd('cashAdv', e.target.value)} className={inp} /></div>
+<div><Lbl t="මුදල (Rs.)" /><input type="number" min="0" placeholder="0" value={f.initPayAmt || ''} onChange={e => upd('initPayAmt', e.target.value)} className={inp} /></div>
+<div><Lbl t="ලැබුණු දිනය" /><input type="date" value={f.initPayDate || todayISO()} onChange={e => upd('initPayDate', e.target.value)} className={inp} /></div>
 </div>
-<div><Lbl t="Advance ලැබුණු දිනය" /><input type="date" value={f.advDate || ''} onChange={e => upd('advDate', e.target.value)} className={inp} /></div>
-<p className="text-xs bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5">ඉතිරි මුදල: <b>Rs. {bal.toLocaleString()}</b></p>
+<div className="grid grid-cols-2 gap-2">
+<select value={f.initPayMethod || 'cash'} onChange={e => upd('initPayMethod', e.target.value)} className={inp}>
+<option value="cash">Cash (Cash tab ට)</option>
+<option value="bank">Bank (Bank පමණි)</option>
+</select>
+<select value={f.initPayKind || 'advance'} onChange={e => upd('initPayKind', e.target.value)} className={inp}>
+<option value="advance">Advance</option>
+<option value="full">Full Payment</option>
+</select>
+</div>
+</div>
+)}
+{!isNew && (
+<div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5 space-y-2">
+<p className="text-xs font-bold text-slate-700">ගෙවීම් ඉතිහාසය (දින කීපයක Cash / Bank ගෙවීම්)</p>
+{existingPayments.length === 0 ? <p className="text-[11px] text-slate-400">ගෙවීම් සටහන් කර නැහැ.</p> : existingPayments.map(p => (
+<div key={p.id} className="flex items-center justify-between bg-white border border-slate-200 rounded-lg px-2 py-1 text-xs">
+<span><b>{p.date}</b> • {p.method === 'cash' ? 'Cash' : 'Bank'} ({p.kind === 'full' ? 'Full Paid' : 'Advance'}) — <b>Rs. {Number(p.amount).toLocaleString()}</b></span>
+<button type="button" onClick={() => removePaymentEntry(p.id)} className="text-rose-600 px-1.5"><i className="fa-solid fa-xmark"></i></button>
+</div>
+))}
+<div className="grid grid-cols-2 gap-2 pt-1">
+<input type="number" min="1" placeholder="මුදල (Rs.)" value={addAmt} onChange={e => setAddAmt(e.target.value)} className={inp} />
+<input type="date" value={addDate} onChange={e => setAddDate(e.target.value)} className={inp} />
+<select value={addMethod} onChange={e => setAddMethod(e.target.value)} className={inp}>
+<option value="cash">Cash</option>
+<option value="bank">Bank</option>
+</select>
+<select value={addKind} onChange={e => setAddKind(e.target.value)} className={inp}>
+<option value="advance">Advance</option>
+<option value="full">Full Payment</option>
+</select>
+</div>
+<button type="button" onClick={handleAddPayment} className="w-full py-1.5 rounded-lg bg-purple-100 text-purple-900 text-xs font-bold border border-purple-300">+ ගෙවීමක් එකතු කරන්න</button>
+</div>
+)}
+<p className="text-xs bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5">ගෙවූ මුළු මුදල: <b>Rs. {paidSoFar.toLocaleString()}</b> • ඉතිරි මුදල: <b>Rs. {bal.toLocaleString()}</b></p>
 <div><Lbl t="Phone number" /><input type="tel" value={f.phone} onChange={e => upd('phone', e.target.value)} className={inp} /></div>
 <div><Lbl t="Address" /><textarea rows="2" value={f.address} onChange={e => upd('address', e.target.value)} className={inp}></textarea></div>
 <div className="grid grid-cols-3 gap-2">
-<div><Lbl t="දිනය" /><input type="date" required value={f.date} onChange={e => upd('date', e.target.value)} className={inp + ' !px-1'} /></div>
+<div><Lbl t="Function දිනය" /><input type="date" required value={f.date} onChange={e => upd('date', e.target.value)} className={inp + ' !px-1'} /></div>
 <div><Lbl t="සිට" /><input type="time" required value={f.fromTime} onChange={e => upd('fromTime', e.target.value)} className={inp + ' !px-1'} /></div>
 <div><Lbl t="දක්වා" /><input type="time" required value={f.toTime} onChange={e => upd('toTime', e.target.value)} className={inp + ' !px-1'} /></div>
 </div>
@@ -414,15 +510,24 @@ return (
 }
 function AptForm({ f, set, onSubmit, onCancel, submitLabel }) {
 const upd = (k, v) => set({ ...f, [k]: v });
+const mode = f.payMode || (Number(f.alreadyPaidUsd) > 0 && !(Number(f.price) > 0) ? 'already_paid' : 'price');
 return (
 <form onSubmit={onSubmit} className="space-y-3">
 <div><Lbl t="Apartment" />
 <div className="flex gap-2">{APARTMENTS.map(a => <button key={a} type="button" onClick={() => upd('apt', a)} className={`flex-1 py-2 rounded-lg text-sm font-bold border ${f.apt === a ? 'bg-cyan-700 text-white border-cyan-700' : 'bg-white text-slate-700 border-slate-300'}`}>{a}</button>)}</div></div>
 <div><Lbl t="Guest Name" /><input type="text" required placeholder="අමුත්තාගේ නම" value={f.guest} onChange={e => upd('guest', e.target.value)} className={inp} /></div>
-<div className="grid grid-cols-2 gap-3">
-<div><Lbl t="Price (Rs.)" /><input type="number" required min="0" value={f.price} onChange={e => upd('price', e.target.value)} className={inp} /></div>
-<div><Lbl t="Advance (Rs.)" /><input type="number" min="0" value={f.advance || ''} onChange={e => upd('advance', e.target.value)} className={inp} /></div>
+<div>
+<Lbl t="ගෙවීම් කාණ්ඩය" />
+<div className="grid grid-cols-2 gap-2">
+<button type="button" onClick={() => set({ ...f, payMode: 'price', alreadyPaidUsd: '' })} className={`py-2 rounded-lg text-xs font-bold border ${mode === 'price' ? 'bg-emerald-700 text-white border-emerald-700' : 'bg-white text-slate-700 border-slate-300'}`}>Price (Rs.)</button>
+<button type="button" onClick={() => set({ ...f, payMode: 'already_paid', price: '' })} className={`py-2 rounded-lg text-xs font-bold border ${mode === 'already_paid' ? 'bg-amber-500 text-slate-900 border-amber-500' : 'bg-white text-slate-700 border-slate-300'}`}>Already Paid (USD $)</button>
 </div>
+</div>
+{mode === 'price' ? (
+<div><Lbl t="Price (Rs.)" /><input type="number" required min="0" placeholder="Rs." value={f.price} onChange={e => upd('price', e.target.value)} className={inp} /></div>
+) : (
+<div><Lbl t="Already Paid (USD $)" /><input type="number" required min="0" step="0.01" placeholder="USD $" value={f.alreadyPaidUsd || ''} onChange={e => upd('alreadyPaidUsd', e.target.value)} className={inp} /></div>
+)}
 <div><Lbl t="කාණ්ඩය (Source)" />
 <select value={normalizeSource(f.source)} onChange={e => upd('source', e.target.value)} className={inp}>
 {SOURCE_OPTIONS.map(s => <option key={s} value={s}>{s}</option>)}
@@ -478,6 +583,7 @@ const [apartments, setApartments] = useState(() => load('gs_apartments_v1', []))
 const [otherIncome, setOtherIncome] = useState(() => load('gs_other_income_v1', []));
 const [incomeSources, setIncomeSources] = useState(() => load('gs_income_sources_v1', []));
 const [hiddenIncomeSources, setHiddenIncomeSources] = useState(() => load('gs_hidden_income_sources_v1', []));
+const [alertSeenMap, setAlertSeenMap] = useState(() => load('gs_std_alert_seen_v1', {}));
 const dataRef = useRef({});
 dataRef.current = { bookings, expenses, expensePresets, hiddenExpensePresets, deleteRequests, roomConfig, staff, attendance, leaves, changeRequests, banquets, cleaning, apartments, otherIncome, incomeSources, hiddenIncomeSources };
 const roomKeys = Object.keys(roomConfig);
@@ -519,6 +625,7 @@ useEffect(() => { localStorage.setItem('gs_apartments_v1', JSON.stringify(apartm
 useEffect(() => { localStorage.setItem('gs_other_income_v1', JSON.stringify(otherIncome)); }, [otherIncome]);
 useEffect(() => { localStorage.setItem('gs_income_sources_v1', JSON.stringify(incomeSources)); }, [incomeSources]);
 useEffect(() => { localStorage.setItem('gs_hidden_income_sources_v1', JSON.stringify(hiddenIncomeSources)); }, [hiddenIncomeSources]);
+useEffect(() => { try { localStorage.setItem('gs_std_alert_seen_v1', JSON.stringify(alertSeenMap)); } catch (e) {} }, [alertSeenMap]);
 const write = useCallback(async (path, data) => {
 if (!BASE) return true;
 verRef.current++;
@@ -809,6 +916,7 @@ const [bqDate, setBqDate] = useState(todayISO());
 const [showBqForm, setShowBqForm] = useState(false);
 const [bqForm, setBqForm] = useState(emptyBq);
 const [editingBanquet, setEditingBanquet] = useState(null);
+const [bqQuickPay, setBqQuickPay] = useState({}); // { [bqId]: { amt, method, date, kind } }
 const [aptForm, setAptForm] = useState(emptyApt);
 const [showAptForm, setShowAptForm] = useState(false);
 const [editingApt, setEditingApt] = useState(null);
@@ -844,7 +952,7 @@ colSetter[col](p => p.filter(x => String(x.id) !== String(id)));
 await write(`${col}/${id}`, null);
 await clearReqs(col, id);
 };
-const startEdit = (col, rec) => col === 'expenses' ? setEditingExpense({ ...rec }) : col === 'attendance' ? setEditingAtt({ ...rec }) : col === 'banquets' ? setEditingBanquet(normBq(rec)) : col === 'otherIncome' ? setEditingIncome({ ...rec }) : col === 'apartments' ? setEditingApt({ ...rec }) : setEditingLeave({ ...rec, fromDate: rec.fromDate || rec.date, toDate: rec.toDate || rec.fromDate || rec.date });
+const startEdit = (col, rec) => col === 'expenses' ? setEditingExpense({ ...rec }) : col === 'attendance' ? setEditingAtt({ ...rec }) : col === 'banquets' ? setEditingBanquet(normBq(rec)) : col === 'otherIncome' ? setEditingIncome({ ...rec }) : col === 'apartments' ? setEditingApt({ ...rec, payMode: rec.payMode || (Number(rec.alreadyPaidUsd) > 0 && !(Number(rec.price) > 0) ? 'already_paid' : 'price') }) : setEditingLeave({ ...rec, fromDate: rec.fromDate || rec.date, toDate: rec.toDate || rec.fromDate || rec.date });
 const approveStatusReq = async (req) => {
 if (!isOwner) return;
 const isApt = req.col === 'apartments';
@@ -973,6 +1081,8 @@ setLeaves(p => p.map(x => x.id === lv.id ? lv : x)); setEditingLeave(null);
 await write(`leaves/${lv.id}`, lv);
 await clearReqs('leaves', lv.id);
 };
+
+// Cash Tab calculation: Apartment payments excluded; Banquet installment payments mapped by payment date & kind ('advance' -> Banquet Cash Advance, 'full' -> Banquet Cash Full Paid)
 const cm = cashMonth || currentMonthISO();
 const cashRows = (() => {
 const map = {};
@@ -984,13 +1094,23 @@ r.bank += bookingBank(b);
 r.count++;
 });
 banquets.forEach(b => {
-const ad = bqAdvDate(b);
-if (ad && ad.startsWith(cm) && (bqCash(b) > 0 || bqBank(b) > 0)) { const r = row(ad); r.bqAdv += bqCash(b); r.bqBank += bqBank(b); }
-if (b.paid && b.date && b.date.startsWith(cm) && bqBal(b) > 0) { const r = row(b.date); if (b.paid.method === 'cash') r.bqPaid += bqBal(b); else r.bqBank += bqBal(b); }
+getBqPayments(b).forEach(p => {
+const pd = p.date || b.date;
+if (!pd || !pd.startsWith(cm)) return;
+const amt = Number(p.amount) || 0;
+if (amt <= 0) return;
+const r = row(pd);
+if (p.method === 'cash') {
+if (p.kind === 'full') r.bqPaid += amt;
+else r.bqAdv += amt;
+} else {
+r.bqBank += amt;
+}
+});
 });
 otherIncome.filter(x => x.date && x.date.startsWith(cm)).forEach(x => { const r = row(x.date); r.inc += Number(x.amount) || 0; r.incCount++; });
 expenses.filter(x => x.date && x.date.startsWith(cm)).forEach(x => { row(x.date).exp += Number(x.amount) || 0; });
-return Object.values(map).sort((a, b) => a.date.localeCompare(b.date)).map(r => ({ ...r, bal: r.bookingCash + r.bqAdv + r.bqPaid + r.inc - r.exp }));
+return Object.values(map).sort((a, b) => b.date.localeCompare(a.date)).map(r => ({ ...r, bal: r.bookingCash + r.bqAdv + r.bqPaid + r.inc - r.exp }));
 })();
 const cashTotals = cashRows.reduce((t, r) => ({
 bookingCash: t.bookingCash + r.bookingCash,
@@ -1007,19 +1127,48 @@ const exportCash = () => downloadCSV(`cash-${cm}.csv`, [
 ...cashRows.map(r => [r.date, r.count, r.bookingCash, r.bank, r.bqAdv, r.bqPaid, r.bqBank, r.inc, r.exp, r.bal]),
 ['TOTAL', '', cashTotals.bookingCash, cashTotals.bank, cashTotals.bqAdv, cashTotals.bqPaid, cashTotals.bqBank, cashTotals.inc, cashTotals.exp, cashTotals.bal]
 ]);
+
 const saveBanquet = async (f, isNew) => {
 if (!isAdmin) return;
 if (!isNew && !canChange('banquets', f.id)) return alert('පැය 12 ඉක්මවා ඇත. Owner ට Request කරන්න.');
 if (!f.name.trim() || !(f.partyType || '').trim() || f.total === '' || !f.date || !f.fromTime || !f.toTime) return alert('නම, Party type, මුළු මුදල, දිනය සහ වේලාවන් ඇතුළත් කරන්න.');
-const bank = Number(f.bankAdv) || 0, cash = Number(f.cashAdv) || 0, total = Number(f.total) || 0;
-if (bank + cash > total) return alert('Bank + Cash Advance මුළු මුදලට වඩා වැඩියි.');
+const total = Number(f.total) || 0;
+let payments = Array.isArray(f.payments) ? [...f.payments] : [];
+if (isNew) {
+const initAmt = Number(f.initPayAmt) || 0;
+if (initAmt > 0) {
+payments.push({
+id: `${Date.now()}_init`,
+kind: f.initPayKind === 'full' ? 'full' : 'advance',
+method: f.initPayMethod === 'bank' ? 'bank' : 'cash',
+amount: initAmt,
+date: f.initPayDate || todayISO()
+});
+}
+}
+const paidSum = payments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+if (paidSum > total) return alert('ගෙවූ මුළු මුදල Banquet Price එකට වඩා වැඩියි.');
 const latest = await pull();
 const base = latest ? latest.remoteBanquets : banquets;
+const bCash = payments.filter(p => p.method === 'cash').reduce((s, p) => s + (Number(p.amount) || 0), 0);
+const bBank = payments.filter(p => p.method === 'bank').reduce((s, p) => s + (Number(p.amount) || 0), 0);
 const rec = {
-...f, id: isNew ? Date.now() : f.id, name: f.name.trim(), partyType: f.partyType.trim(),
-guests: Number(f.guests) || 0, total, bankAdv: bank, cashAdv: cash, advance: bank + cash, advDate: f.advDate || todayISO(),
-paid: f.paid || null,
-phone: (f.phone || '').trim(), address: (f.address || '').trim(), note: (f.note || '').trim(),
+id: isNew ? Date.now() : f.id,
+name: f.name.trim(),
+partyType: f.partyType.trim(),
+guests: Number(f.guests) || 0,
+total,
+payments,
+bankAdv: bBank,
+cashAdv: bCash,
+advance: bCash + bBank,
+advDate: payments[0]?.date || todayISO(),
+phone: (f.phone || '').trim(),
+address: (f.address || '').trim(),
+date: f.date,
+fromTime: f.fromTime,
+toTime: f.toTime,
+note: (f.note || '').trim(),
 createdAt: isNew ? nowMs() : f.createdAt
 };
 const iv = bqInterval(rec);
@@ -1030,23 +1179,47 @@ await write(`banquets/${rec.id}`, rec);
 if (isNew) { setBqForm(emptyBq()); setShowBqForm(false); setBqDate(rec.date); setBqMonth(rec.date.slice(0, 7)); }
 else { setEditingBanquet(null); clearReqs('banquets', rec.id); }
 };
-const markBqPaid = async (b, method) => {
-if (!isAdmin || b.paid) return;
-if ((b.date || '') > todayISO()) return alert('Full Paid ලකුණු කළ හැක්කේ Banquet දිනයේ සිට පමණයි.');
+
+const addBqInstallment = async (b, amtRaw, method, payDate, kind) => {
+if (!isAdmin) return;
+const amt = Number(amtRaw) || 0;
+if (amt <= 0) return alert('කරුණාකර ගෙවන මුදල ඇතුළත් කරන්න.');
+if (!payDate) return alert('දිනය තෝරන්න.');
 const bal = bqBal(b);
-if (!confirm(`${b.name}: ඉතිරි Rs. ${bal.toLocaleString()} ${method === 'cash' ? 'Cash' : 'Bank'} මගින් ලැබුණා ලෙස Full Paid ලකුණු කරන්නද?`)) return;
-const u = { ...b, paid: { method, amount: bal, date: b.date, at: nowMs() } };
+if (amt > bal) return alert(`ඉතිරිව ඇත්තේ Rs. ${bal.toLocaleString()} පමණි. ඊට වඩා වැඩි මුදලක් ඇතුළත් කළ නොහැක.`);
+const entry = {
+id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+kind: kind === 'full' ? 'full' : 'advance',
+method: method === 'bank' ? 'bank' : 'cash',
+amount: amt,
+date: payDate
+};
+const nextPayments = [...getBqPayments(b), entry];
+const u = {
+...b,
+payments: nextPayments,
+bankAdv: nextPayments.filter(p => p.method === 'bank').reduce((s, p) => s + (Number(p.amount) || 0), 0),
+cashAdv: nextPayments.filter(p => p.method === 'cash').reduce((s, p) => s + (Number(p.amount) || 0), 0)
+};
+setBanquets(p => p.map(x => String(x.id) === String(u.id) ? u : x));
+await write(`banquets/${u.id}`, u);
+setBqQuickPay(prev => ({ ...prev, [b.id]: { amt: '', method: 'cash', date: todayISO(), kind: 'advance' } }));
+};
+
+const removeBqPayment = async (b, payId) => {
+if (!isAdmin) return;
+if (!confirm('මෙම ගෙවීම් සටහන ඉවත් කරන්නද?')) return;
+const nextPayments = getBqPayments(b).filter(p => p.id !== payId);
+const u = {
+...b,
+payments: nextPayments,
+bankAdv: nextPayments.filter(p => p.method === 'bank').reduce((s, p) => s + (Number(p.amount) || 0), 0),
+cashAdv: nextPayments.filter(p => p.method === 'cash').reduce((s, p) => s + (Number(p.amount) || 0), 0)
+};
 setBanquets(p => p.map(x => String(x.id) === String(u.id) ? u : x));
 await write(`banquets/${u.id}`, u);
 };
-const canUnpay = (b) => !!b.paid && (isOwner || (isAdmin && nowMs() - (b.paid.at || 0) < WINDOW_MS));
-const undoBqPaid = async (b) => {
-if (!canUnpay(b)) return alert('පැය 12 ඉක්මවා ඇත. Owner ට පමණක් Full Paid ඉවත් කළ හැක.');
-if (!confirm('Full Paid ලකුණ ඉවත් කරන්නද?')) return;
-const u = { ...b }; delete u.paid;
-setBanquets(p => p.map(x => String(x.id) === String(u.id) ? u : x));
-await write(`banquets/${u.id}`, u);
-};
+
 const bm = bqMonth || currentMonthISO();
 const [bqY, bqM] = bm.split('-').map(Number);
 const bqCells = [...Array(new Date(bqY, bqM - 1, 1).getDay()).fill(null),
@@ -1055,17 +1228,41 @@ const bqShift = (d) => { let m = bqM + d, y = bqY; if (m < 1) { m = 12; y--; } i
 const bqSort = (a, b) => (a.date + (a.fromTime || '')).localeCompare(b.date + (b.fromTime || ''));
 const bqMonthList = banquets.filter(b => b.date && b.date.startsWith(bm)).sort(bqSort);
 const bqDayList = banquets.filter(b => b.date === bqDate).sort(bqSort);
-const bqTotals = bqMonthList.reduce((t, b) => ({ n: t.n + 1, guests: t.guests + (Number(b.guests) || 0), total: t.total + (Number(b.total) || 0), bank: t.bank + bqBank(b), cash: t.cash + bqCash(b), bal: t.bal + (b.paid ? 0 : bqBal(b)) }), { n: 0, guests: 0, total: 0, bank: 0, cash: 0, bal: 0 });
+const bqTotals = (() => {
+let n = 0, guests = 0, total = 0, cashAdv = 0, bankAdv = 0, cashFull = 0, bankFull = 0, bal = 0;
+bqMonthList.forEach(b => {
+n++;
+guests += Number(b.guests) || 0;
+total += Number(b.total) || 0;
+bal += bqBal(b);
+getBqPayments(b).forEach(p => {
+const amt = Number(p.amount) || 0;
+if (p.kind === 'full') {
+if (p.method === 'cash') cashFull += amt;
+else bankFull += amt;
+} else {
+if (p.method === 'cash') cashAdv += amt;
+else bankAdv += amt;
+}
+});
+});
+return { n, guests, total, cashAdv, bankAdv, cashFull, bankFull, bal };
+})();
 const exportBanquets = () => downloadCSV(`banquet-${bm}.csv`, [
-['Date', 'From', 'To', 'Name', 'Party type', 'Guests', 'Price', 'Bank advance', 'Cash advance', 'Advance date', 'Balance', 'Full paid', 'Paid method', 'Phone', 'Address', 'Note'],
-...bqMonthList.map(b => [b.date, b.fromTime, b.toTime, b.name, b.partyType, b.guests, b.total, bqBank(b), bqCash(b), bqAdvDate(b), b.paid ? 0 : bqBal(b), b.paid ? 'Yes' : 'No', b.paid ? b.paid.method : '', b.phone, b.address, b.note])
+['Date', 'From', 'To', 'Name', 'Party type', 'Guests', 'Price', 'Paid total', 'Balance', 'Payments detail', 'Phone', 'Address', 'Note'],
+...bqMonthList.map(b => {
+const payStr = getBqPayments(b).map(p => `${p.date} ${p.method.toUpperCase()} (${p.kind}) Rs.${p.amount}`).join(' | ');
+return [b.date, b.fromTime, b.toTime, b.name, b.partyType, b.guests, b.total, bqPaidTotal(b), bqBal(b), payStr, b.phone, b.address, b.note];
+})
 ]);
 const renderBanquet = (b, dim = false) => {
-const bank = bqBank(b), cash = bqCash(b), bal = bqBal(b);
-const paid = b.paid;
-const dayCame = (b.date || '') <= todayISO();
+const pays = getBqPayments(b);
+const paidSum = bqPaidTotal(b);
+const bal = bqBal(b);
+const fullyPaid = isBqFullyPaid(b);
+const qp = bqQuickPay[b.id] || { amt: bal > 0 ? String(bal) : '', method: 'cash', date: (b.date && b.date <= todayISO()) ? b.date : todayISO(), kind: 'full' };
 return (
-<div key={b.id} className={`bg-white p-3 rounded-xl border border-purple-200 shadow-sm space-y-1.5 ${dim ? 'opacity-60' : ''}`}>
+<div key={b.id} className={`bg-white p-3 rounded-xl border border-purple-200 shadow-sm space-y-2 ${dim ? 'opacity-65' : ''}`}>
 <div className="flex justify-between items-start gap-2">
 <div>
 <p className="text-sm font-bold">{b.name}</p>
@@ -1074,29 +1271,55 @@ return (
 </div>
 <div className="text-right shrink-0">
 <p className="text-sm font-bold text-emerald-700">Rs. {Number(b.total || 0).toLocaleString()}</p>
-<p className="text-[11px] text-sky-700">Bank Adv {bank.toLocaleString()}</p>
-<p className="text-[11px] text-amber-700">Cash Adv {cash.toLocaleString()}</p>
-<p className="text-[11px] font-semibold text-slate-700">ඉතිරි {(paid ? 0 : bal).toLocaleString()}</p>
+<p className="text-[11px] text-slate-600">ගෙවූ: <b className="text-purple-800">{paidSum.toLocaleString()}</b></p>
+<p className="text-[11px] font-semibold text-rose-700">ඉතිරි: {bal.toLocaleString()}</p>
 </div>
 </div>
-{(bank > 0 || cash > 0) && <p className="text-[11px] text-slate-500">Advance ලැබුණු දිනය: {bqAdvDate(b)}</p>}
+<div className="bg-purple-50/60 border border-purple-100 rounded-lg p-2 space-y-1">
+<p className="text-[11px] font-bold text-purple-900">ගෙවීම් විස්තර ({pays.length}):</p>
+{pays.length === 0 ? (
+<p className="text-[11px] text-slate-400">තවම ගෙවීම් සටහන් කර නැහැ.</p>
+) : pays.map(p => (
+<div key={p.id} className="flex items-center justify-between text-[11px] bg-white border border-purple-100 rounded px-2 py-1">
+<div>
+<span className="font-bold text-slate-800">{p.date}</span>
+<span className={`ml-1.5 px-1.5 py-0.5 rounded font-bold ${p.method === 'cash' ? 'bg-amber-100 text-amber-800' : 'bg-sky-100 text-sky-800'}`}>
+{p.method === 'cash' ? 'Cash' : 'Bank'}
+</span>
+<span className="ml-1 text-slate-600">({p.kind === 'full' ? 'Full Paid' : 'Advance'})</span>
+</div>
+<div className="flex items-center gap-1.5">
+<b className="text-slate-900">Rs. {Number(p.amount).toLocaleString()}</b>
+{isAdmin && <button type="button" onClick={() => removeBqPayment(b, p.id)} className="text-rose-500 hover:text-rose-700"><i className="fa-solid fa-xmark"></i></button>}
+</div>
+</div>
+))}
+</div>
 {b.phone && <p className="text-xs text-slate-600"><i className="fa-solid fa-phone"></i> <a href={`tel:${b.phone}`} className="text-sky-700 underline">{b.phone}</a></p>}
 {b.address && <p className="text-xs text-slate-600"><i className="fa-solid fa-location-dot"></i> {b.address}</p>}
 {b.note && <p className="text-xs text-slate-600 bg-slate-50 px-2 py-1 rounded">සටහන: {b.note}</p>}
-{paid ? (
-<div className="flex items-center justify-between gap-2 bg-emerald-50 border border-emerald-200 rounded-lg px-2 py-1.5">
-<p className="text-xs font-bold text-emerald-800">✅ Full Paid • {paid.method === 'cash' ? 'Cash' : 'Bank'} • Rs. {Number(paid.amount || 0).toLocaleString()}</p>
-{canUnpay(b) && <button type="button" onClick={() => undoBqPaid(b)} className="text-[11px] font-semibold px-2 py-1 rounded bg-white border border-slate-300 text-slate-600">ඉවත් කරන්න</button>}
+{fullyPaid ? (
+<div className="bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5">
+<p className="text-xs font-bold text-emerald-800">✅ සම්පූර්ණ මුදල ගෙවා ඇත (Rs. {paidSum.toLocaleString()})</p>
 </div>
-) : dayCame ? (
-<div className="space-y-1">
-<p className="text-[11px] font-semibold text-slate-600">ඉතිරි Rs. {bal.toLocaleString()} ලැබුණාද?</p>
-<div className="flex gap-2">
-<button type="button" onClick={() => markBqPaid(b, 'bank')} className="flex-1 py-1.5 rounded-lg text-xs font-bold bg-sky-600 text-white">Full Paid • Bank</button>
-<button type="button" onClick={() => markBqPaid(b, 'cash')} className="flex-1 py-1.5 rounded-lg text-xs font-bold bg-amber-500 text-slate-900">Full Paid • Cash</button>
+) : isAdmin && (
+<div className="bg-slate-50 border border-slate-200 rounded-lg p-2 space-y-1.5">
+<p className="text-[11px] font-bold text-slate-700">+ Advance / ඉතිරි Payment එකතු කරන්න (ඉතිරි Rs. {bal.toLocaleString()})</p>
+<div className="grid grid-cols-2 gap-1.5">
+<input type="number" min="1" max={bal} placeholder="මුදල (Rs.)" value={qp.amt} onChange={e => setBqQuickPay(prev => ({ ...prev, [b.id]: { ...qp, amt: e.target.value } }))} className={inp + ' !p-1.5 text-xs'} />
+<input type="date" value={qp.date} onChange={e => setBqQuickPay(prev => ({ ...prev, [b.id]: { ...qp, date: e.target.value } }))} className={inp + ' !p-1.5 text-xs'} />
+<select value={qp.method} onChange={e => setBqQuickPay(prev => ({ ...prev, [b.id]: { ...qp, method: e.target.value } }))} className={inp + ' !p-1.5 text-xs'}>
+<option value="cash">Cash</option>
+<option value="bank">Bank</option>
+</select>
+<select value={qp.kind} onChange={e => setBqQuickPay(prev => ({ ...prev, [b.id]: { ...qp, kind: e.target.value } }))} className={inp + ' !p-1.5 text-xs'}>
+<option value="advance">Advance</option>
+<option value="full">Full Paid</option>
+</select>
 </div>
+<button type="button" onClick={() => addBqInstallment(b, qp.amt, qp.method, qp.date, qp.kind)} className="w-full py-1.5 rounded-lg text-xs font-bold bg-purple-700 text-white">ගෙවීම සටහන් කරන්න</button>
 </div>
-) : <p className="text-[11px] text-slate-400">Full Paid ලකුණු කළ හැක්කේ Banquet දිනයේ සිට.</p>}
+)}
 {recActions('banquets', b, `Banquet: ${b.name} • ${b.date} ${b.fromTime}-${b.toTime}`)}
 </div>);
 };
@@ -1224,22 +1447,46 @@ return { iso, day: i + 1, wd, per };
 const sumBy = (arr, f) => arr.reduce((t, x) => t + (Number(f(x)) || 0), 0);
 const aptStats = (name) => {
 const l = aptMonthList.filter(a => a.apt === name);
-return { list: l, n: l.length, total: sumBy(l, x => x.price), adv: sumBy(l, x => x.advance),
-arr: sumBy(l.filter(x => x.status === 'arrived'), x => x.price), not: sumBy(l.filter(x => x.status === 'not_arrived'), x => x.price) };
+const liveL = l.filter(x => x.status !== 'not_arrived');
+return {
+list: l,
+n: l.length,
+total: sumBy(liveL, x => x.price),
+cashApt: sumBy(liveL.filter(x => x.paid && x.paid.method === 'cash'), x => x.price),
+bankApt: sumBy(liveL.filter(x => x.paid && x.paid.method === 'bank'), x => x.price),
+unpaidRs: sumBy(liveL.filter(x => (Number(x.price) || 0) > 0 && !x.paid), x => x.price),
+alreadyPaidUsd: sumBy(liveL, x => x.alreadyPaidUsd),
+arr: sumBy(l.filter(x => x.status === 'arrived'), x => x.price),
+not: sumBy(l.filter(x => x.status === 'not_arrived'), x => x.price)
+};
 };
 const exportApts = () => downloadCSV(`apartments-${aptMonth}.csv`, [
-['Apartment', 'Guest', 'Check-in', 'Check-out', 'Source', 'Price', 'Advance', 'Balance', 'Status', 'Notes'],
-...aptMonthList.map(a => [a.apt, a.guest, `${a.checkInDate} ${a.checkInTime || ''}`, `${a.checkOutDate} ${a.checkOutTime || ''}`, normalizeSource(a.source), a.price, a.advance || 0, Math.max(0, (a.price || 0) - (a.advance || 0)), a.status, a.notes])
+['Apartment', 'Guest', 'Check-in', 'Check-out', 'Source', 'Price (Rs.)', 'Already Paid (USD $)', 'Payment Method', 'Status', 'Notes'],
+...aptMonthList.map(a => [a.apt, a.guest, `${a.checkInDate} ${a.checkInTime || ''}`, `${a.checkOutDate} ${a.checkOutTime || ''}`, normalizeSource(a.source), Number(a.price) || 0, Number(a.alreadyPaidUsd) || 0, a.paid ? (a.paid.method === 'cash' ? 'Cash Apartment' : 'Bank Apartment') : (Number(a.alreadyPaidUsd) > 0 ? 'Already Paid ($)' : 'Unpaid'), a.status, a.notes])
 ]);
 const saveApt = async (f, isNew) => {
 if (!isAdmin) return;
 if (!isNew && !canChange('apartments', f.id)) return alert('පැය 12 ඉක්මවා ඇත. Owner ට Request කරන්න.');
-if (!f.guest.trim() || f.price === '' || !f.checkInDate || !f.checkOutDate) return alert('නම, මුදල සහ දින ඇතුළත් කරන්න.');
+const mode = f.payMode || (Number(f.alreadyPaidUsd) > 0 && !(Number(f.price) > 0) ? 'already_paid' : 'price');
+if (!f.guest.trim() || !f.checkInDate || !f.checkOutDate) return alert('නම සහ දින ඇතුළත් කරන්න.');
+if (mode === 'price' && f.price === '') return alert('Price (Rs.) ඇතුළත් කරන්න.');
+if (mode === 'already_paid' && f.alreadyPaidUsd === '') return alert('Already Paid (USD $) ඇතුළත් කරන්න.');
 const latest = await pull();
 const base = latest ? latest.remoteApartments : apartments;
+const priceVal = mode === 'price' ? (Number(f.price) || 0) : 0;
+const usdVal = mode === 'already_paid' ? (Number(f.alreadyPaidUsd) || 0) : 0;
 const rec = {
-...f, id: isNew ? Date.now() : f.id, guest: f.guest.trim(), price: Number(f.price) || 0, advance: Number(f.advance) || 0,
-source: normalizeSource(f.source), notes: (f.notes || '').trim(), status: isNew ? 'pending' : (f.status || 'pending'),
+...f,
+id: isNew ? Date.now() : f.id,
+guest: f.guest.trim(),
+payMode: mode,
+price: priceVal,
+alreadyPaidUsd: usdVal,
+advance: 0,
+paid: mode === 'price' ? (f.paid || null) : null,
+source: normalizeSource(f.source),
+notes: (f.notes || '').trim(),
+status: isNew ? 'pending' : (f.status || 'pending'),
 createdAt: isNew ? nowMs() : f.createdAt
 };
 const c = findAptConflict(rec, rec.id, base);
@@ -1259,6 +1506,23 @@ if (t.status === 'not_arrived' && status !== 'not_arrived') { const c = findAptC
 setApartments(apartments.map(a => String(a.id) === String(id) ? u : a));
 await write(`apartments/${id}`, u);
 };
+const markAptPaid = async (a, method) => {
+if (!isAdmin || a.paid) return;
+if ((a.checkInDate || '') > todayISO()) return alert('Payment ලකුණු කළ හැක්කේ Check-in දිනයේ සිට පමණයි.');
+const amt = Number(a.price) || 0;
+if (!confirm(`${a.guest} (${a.apt}): Rs. ${amt.toLocaleString()} ${method === 'cash' ? 'Cash Payment' : 'Bank Payment'} ලෙස සටහන් කරන්නද?`)) return;
+const u = { ...a, paid: { method, amount: amt, date: a.checkInDate, at: nowMs() } };
+setApartments(p => p.map(x => String(x.id) === String(u.id) ? u : x));
+await write(`apartments/${u.id}`, u);
+};
+const undoAptPaid = async (a) => {
+if (!canUnpay(a)) return alert('පැය 12 ඉක්මවා ඇත. Owner ට පමණක් Payment ලකුණ ඉවත් කළ හැක.');
+if (!confirm('Payment ලකුණ ඉවත් කරන්නද?')) return;
+const u = { ...a }; delete u.paid;
+setApartments(p => p.map(x => String(x.id) === String(u.id) ? u : x));
+await write(`apartments/${u.id}`, u);
+};
+const canUnpay = (rec) => !!rec?.paid && (isOwner || (isAdmin && nowMs() - (rec.paid.at || 0) < WINDOW_MS));
 const hiddenSourceNames = useMemo(() => new Set(hiddenIncomeSources.map(x => String(x.name || '').toLowerCase())), [hiddenIncomeSources]);
 const sourceNames = useMemo(() => [...new Set([...DEFAULT_SOURCES, ...incomeSources.map(s => s.name), ...otherIncome.map(x => x.source).filter(Boolean)])]
 .filter(name => !hiddenSourceNames.has(name.toLowerCase())), [incomeSources, otherIncome, hiddenSourceNames]);
@@ -1269,11 +1533,11 @@ const incomeBySource = sourceNames.map(name => { const l = incomeMonthList.filte
 const incomeByDay = (() => {
 const m = {};
 incomeMonthList.forEach(x => { (m[x.date] = m[x.date] || []).push(x); });
-return Object.entries(m).sort((a, b) => b[0].localeCompare(a[0])).map(([date, list]) => ({ date, list: [...list].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)), total: sumBy(list, x => x.amount) }));
+return Object.entries(m).sort((a, b) => b[0].localeCompare(a[0])).map(([date, list]) => ({ date, list: [...list].sort((a, b) => (b.createdAt || b.id || 0) - (a.createdAt || a.id || 0)), total: sumBy(list, x => x.amount) }));
 })();
 const exportIncome = () => downloadCSV(`other-income-${im}.csv`, [
 ['Date', 'Source', 'Amount', 'Note'],
-...[...incomeMonthList].sort((a, b) => a.date.localeCompare(b.date)).map(x => [x.date, x.source, x.amount, x.note || '']),
+...[...incomeMonthList].sort((a, b) => b.date.localeCompare(a.date)).map(x => [x.date, x.source, x.amount, x.note || '']),
 ['TOTAL', '', incomeTotal, '']
 ]);
 const saveIncome = async (f, isNew) => {
@@ -1368,7 +1632,7 @@ return { id, label, soft, total: perType.reduce((s, x) => s + x.left, 0), perTyp
 });
 const pkgAvailability = computePkgAvail(selDate);
 const todayPkgAvail = computePkgAvail(today);
-const standardLowAlerts = useMemo(() => {
+const rawStandardLowAlerts = useMemo(() => {
 const thresholds = [
 { key: 'Cabana', min: 2, defaultLabel: 'Cabana' },
 { key: 'Double', min: 2, defaultLabel: 'Double Room' },
@@ -1388,7 +1652,7 @@ if (!cfgInfo || (Number(cfgInfo.total) || 0) <= 0) return;
 const used = peak(activeBookings, key, win);
 const left = Math.max(0, (Number(cfgInfo.total) || 0) - used);
 if (left < min) {
-lowItems.push({ key, label: cfgInfo.label || defaultLabel, left, min });
+lowItems.push({ sig: `${iso}|${key}|${left}`, key, label: cfgInfo.label || defaultLabel, left, min });
 }
 });
 if (lowItems.length > 0) {
@@ -1397,6 +1661,33 @@ alerts.push({ date: iso, items: lowItems });
 }
 return alerts;
 }, [bookings, roomConfig, today]);
+useEffect(() => {
+const now = Date.now();
+const activeSigs = new Set();
+rawStandardLowAlerts.forEach(al => al.items.forEach(it => activeSigs.add(it.sig)));
+let changed = false;
+const next = { ...alertSeenMap };
+activeSigs.forEach(sig => {
+if (!next[sig]) { next[sig] = now; changed = true; }
+});
+Object.keys(next).forEach(sig => {
+if (!activeSigs.has(sig)) { delete next[sig]; changed = true; }
+});
+if (changed) setAlertSeenMap(next);
+}, [rawStandardLowAlerts]);
+const standardLowAlerts = useMemo(() => {
+const now = Date.now();
+const ONE_DAY_MS = 24 * 3600 * 1000;
+const TWO_DAYS_MS = 48 * 3600 * 1000;
+return rawStandardLowAlerts.map(al => {
+const visibleItems = al.items.map(it => {
+const firstSeen = alertSeenMap[it.sig] || now;
+const age = now - firstSeen;
+return { ...it, age, isNew: age < ONE_DAY_MS };
+}).filter(it => it.age < TWO_DAYS_MS);
+return { date: al.date, items: visibleItems, hasNew: visibleItems.some(i => i.isNew) };
+}).filter(al => al.items.length > 0);
+}, [rawStandardLowAlerts, alertSeenMap]);
 const renderStandardLowBanner = () => {
 if (standardLowAlerts.length === 0) return null;
 return (
@@ -1411,11 +1702,15 @@ return (
 <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
 {standardLowAlerts.map(al => (
 <div key={al.date} className="bg-white border border-rose-200 rounded-lg px-2.5 py-1.5 text-xs flex flex-wrap items-center justify-between gap-1.5">
+<div className="flex items-center gap-1.5">
 <span className="font-bold text-slate-800">{al.date}</span>
+{al.hasNew && <span className="text-[10px] font-extrabold bg-emerald-600 text-white px-1.5 py-0.5 rounded uppercase tracking-wide">NEW</span>}
+</div>
 <div className="flex flex-wrap gap-1 justify-end">
 {al.items.map(it => (
-<span key={it.key} className="text-[11px] font-semibold bg-rose-100 text-rose-800 px-2 py-0.5 rounded">
+<span key={it.key} className="text-[11px] font-semibold bg-rose-100 text-rose-800 px-2 py-0.5 rounded inline-flex items-center gap-1">
 {it.label}: {it.left} ඉතිරි (&lt; {it.min})
+{it.isNew && <span className="text-[9px] font-bold bg-emerald-600 text-white px-1 rounded">NEW</span>}
 </span>
 ))}
 </div>
@@ -1472,7 +1767,8 @@ adv: sum(monthlyBookings, bookingBank),
 bySource
 };
 }, [monthlyBookings]);
-const monthlyExpenses = useMemo(() => expenses.filter(x => x.date && x.date.startsWith(expenseMonth)).sort((a, b) => a.date.localeCompare(b.date)), [expenses, expenseMonth]);
+const monthlyExpenses = useMemo(() => expenses.filter(x => x.date && x.date.startsWith(expenseMonth))
+.sort((a, b) => b.date.localeCompare(a.date) || (b.createdAt || b.id || 0) - (a.createdAt || a.id || 0)), [expenses, expenseMonth]);
 const expenseTotal = sum(monthlyExpenses, x => x.amount);
 const changeMonth = (d) => {
 let m = calMonth + d, y = calYear;
@@ -1539,7 +1835,10 @@ className={`px-2.5 py-1 rounded-lg text-xs font-semibold border bg-amber-50 text
 };
 const renderAptCard = (a) => {
 const decided = a.status === 'arrived' || a.status === 'not_arrived';
-const adv = Number(a.advance) || 0, price = Number(a.price) || 0;
+const price = Number(a.price) || 0;
+const usd = Number(a.alreadyPaidUsd) || 0;
+const isPriceMode = price > 0;
+const checkInCame = (a.checkInDate || '') <= todayISO();
 const pend = hasReq('apartments', a.id);
 const badge = (st, txt, cls) => a.status === st && (
 <button type="button" disabled={!isAdmin} onClick={() => setAptStatus(a.id, st === 'arrived' ? 'not_arrived' : 'arrived')}
@@ -1547,21 +1846,54 @@ className={`inline-block mt-1 text-[11px] px-2 py-0.5 rounded-full font-semibold
 );
 return (
 <div key={a.id} className="bg-white p-3 rounded-xl border border-cyan-200 shadow-sm space-y-2">
-<div className="flex justify-between items-start">
+<div className="flex justify-between items-start gap-2">
 <div>
+<div className="flex items-center gap-1.5 flex-wrap">
 <span className="text-[11px] font-bold bg-cyan-100 text-cyan-800 px-2 py-0.5 rounded-full">{a.apt}</span>
+{isPriceMode && a.paid && (
+<span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${a.paid.method === 'cash' ? 'bg-emerald-100 text-emerald-800' : 'bg-sky-100 text-sky-800'}`}>
+{a.paid.method === 'cash' ? 'Cash Apartment' : 'Bank Apartment'}
+</span>
+)}
+{!isPriceMode && usd > 0 && (
+<span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">Already Paid ($)</span>
+)}
+</div>
 <p className="text-sm font-bold mt-1">{a.guest}</p>
 <p className="text-xs text-slate-600">{a.checkInDate} {a.checkInTime} → {a.checkOutDate} {a.checkOutTime}</p>
 <p className="text-xs text-slate-600">කාණ්ඩය: <span className="font-semibold">{normalizeSource(a.source)}</span></p>
-{adv > 0 && <p className="text-xs text-sky-700">Advance: <b>Rs. {adv.toLocaleString()}</b> • ඉතිරි: <b>Rs. {Math.max(0, price - adv).toLocaleString()}</b></p>}
 {a.notes && <p className="text-xs text-slate-600 mt-1 bg-slate-50 px-2 py-1 rounded">සටහන: {a.notes}</p>}
 </div>
-<div className="text-right">
+<div className="text-right shrink-0">
+{isPriceMode ? (
 <p className="text-sm font-bold text-emerald-700">Rs. {price.toLocaleString()}</p>
+) : (
+<p className="text-sm font-bold text-amber-700">$ {usd.toLocaleString()}</p>
+)}
 {badge('arrived', 'පැමිණියා', 'bg-emerald-100 text-emerald-800')}
 {badge('not_arrived', 'නොපැමිණි', 'bg-rose-100 text-rose-800')}
 </div>
 </div>
+{isAdmin && isPriceMode && a.status !== 'not_arrived' && (
+a.paid ? (
+<div className="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5">
+<p className="text-xs font-bold text-slate-800">
+{a.paid.method === 'cash' ? '💵 Cash Apartment' : '🏦 Bank Apartment'} • Rs. {Number(a.paid.amount || price).toLocaleString()}
+</p>
+{canUnpay(a) && <button type="button" onClick={() => undoAptPaid(a)} className="text-[11px] font-semibold px-2 py-0.5 rounded bg-white border border-slate-300 text-slate-600">ඉවත් කරන්න</button>}
+</div>
+) : checkInCame ? (
+<div className="space-y-1 pt-1 border-t border-slate-100">
+<p className="text-[11px] font-semibold text-slate-600">Check-in ගෙවීම (Rs. {price.toLocaleString()}):</p>
+<div className="flex gap-2">
+<button type="button" onClick={() => markAptPaid(a, 'cash')} className="flex-1 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 text-white">Cash Payment</button>
+<button type="button" onClick={() => markAptPaid(a, 'bank')} className="flex-1 py-1.5 rounded-lg text-xs font-bold bg-sky-600 text-white">Bank Payment</button>
+</div>
+</div>
+) : (
+<p className="text-[11px] text-slate-400">Cash / Bank Payment ලකුණු කළ හැක්කේ Check-in දිනයේ ({a.checkInDate}) සිට පමණයි.</p>
+)
+)}
 {isAdmin && !decided && (
 <div className="flex gap-2 pt-2 border-t border-slate-100">
 <button type="button" onClick={() => setAptStatus(a.id, 'arrived')} className="flex-1 py-1.5 rounded-lg text-xs font-semibold border bg-emerald-50 text-emerald-700 border-emerald-200"><i className="fa-solid fa-check"></i> පැමිණියා</button>
@@ -2077,8 +2409,8 @@ return (
 <div className="bg-rose-50 border border-rose-200 p-3 rounded-xl text-center"><p className="text-[11px] font-semibold text-rose-800">වියදම් (−)</p><p className="text-sm font-bold text-rose-900 mt-1">Rs. {cashTotals.exp.toLocaleString()}</p></div>
 </div>
 <div className="bg-slate-800 p-3 rounded-xl text-center"><p className="text-[11px] text-slate-300">Cash balance</p><p className="text-lg font-bold text-amber-300 mt-1">Rs. {cashTotals.bal.toLocaleString()}</p></div>
-<p className="text-[11px] text-sky-700 bg-sky-50 border border-sky-200 rounded-lg px-2.5 py-1.5">Banquet Bank මුදල් (Advance + Full Paid): <b>Rs. {cashTotals.bqBank.toLocaleString()}</b> — Cash balance එකට ඇතුළත් නැහැ.</p>
-<p className="text-[11px] text-slate-500">Cash = පැමිණි (✅) Booking Cash (Price − Bank) + Banquet Cash Advance (ලැබුණු දිනයේ) + Banquet Cash Full Paid (Banquet දිනයේ) + Other Income − වියදම්. Booking Bank සහ Apartment ඇතුළත් නැහැ.</p>
+<p className="text-[11px] text-sky-700 bg-sky-50 border border-sky-200 rounded-lg px-2.5 py-1.5">Banquet Bank මුදල්: <b>Rs. {cashTotals.bqBank.toLocaleString()}</b> — Cash balance එකට ඇතුළත් නැහැ. (Apartment ගෙවීම් මෙහි ඇතුළත් නැහැ.)</p>
+<p className="text-[11px] text-slate-500">Cash = පැමිණි (✅) Booking Cash (Price − Bank) + Banquet Cash Advance + Banquet Cash Full Paid + Other Income − වියදම්. Booking Bank සහ Banquet Bank Cash balance එකට ඇතුළත් නැහැ.</p>
 {cashRows.length === 0 ? <div className="bg-white p-6 rounded-xl border text-center text-xs text-slate-500">මෙම මාසය සඳහා දත්ත නැහැ.</div> : cashRows.map(r => (
 <div key={r.date} className="bg-white p-3 rounded-xl border border-slate-200 shadow-sm space-y-1">
 <div className="flex justify-between items-center">
@@ -2086,8 +2418,8 @@ return (
 <p className={`text-sm font-bold ${r.bal < 0 ? 'text-rose-700' : 'text-emerald-700'}`}>Rs. {r.bal.toLocaleString()}</p>
 </div>
 {r.count > 0 && <p className="text-[11px] text-slate-600">පැමිණි {r.count} • Booking Cash Rs. {r.bookingCash.toLocaleString()}{r.bank > 0 ? ` • Bank Rs. ${r.bank.toLocaleString()} (නිකම් පෙන්වයි)` : ''}</p>}
-{r.bqAdv > 0 && <p className="text-[11px] text-amber-700">Banquet Cash Advance + Rs. {r.bqAdv.toLocaleString()}</p>}
-{r.bqPaid > 0 && <p className="text-[11px] text-purple-700">Banquet Cash Full Paid + Rs. {r.bqPaid.toLocaleString()}</p>}
+{r.bqAdv > 0 && <p className="text-[11px] text-amber-700 font-semibold">Banquet Cash Advance + Rs. {r.bqAdv.toLocaleString()}</p>}
+{r.bqPaid > 0 && <p className="text-[11px] text-purple-700 font-semibold">Banquet Cash Full Paid + Rs. {r.bqPaid.toLocaleString()}</p>}
 {r.bqBank > 0 && <p className="text-[11px] text-sky-700">Banquet Bank Rs. {r.bqBank.toLocaleString()} (Cash ට නැහැ)</p>}
 {r.incCount > 0 && <p className="text-[11px] text-teal-700">Other Income + Rs. {r.inc.toLocaleString()}</p>}
 {r.exp > 0 && <p className="text-[11px] text-rose-700">වියදම් − Rs. {r.exp.toLocaleString()}</p>}
@@ -2101,7 +2433,7 @@ return (
 {showBqForm && (
 <div className={card}>
 <h2 className="text-sm font-bold border-b pb-2 mb-3">අලුත් Banquet</h2>
-<BanquetForm f={bqForm} set={setBqForm} onSubmit={(e) => { e.preventDefault(); saveBanquet(bqForm, true); }} submitLabel="Banquet Save කරන්න" />
+<BanquetForm f={bqForm} set={setBqForm} isNew={true} onSubmit={(e) => { e.preventDefault(); saveBanquet(bqForm, true); }} submitLabel="Banquet Save කරන්න" />
 </div>
 )}
 <div className="bg-white border border-slate-200 rounded-xl p-3 shadow-sm">
@@ -2133,12 +2465,16 @@ return (
 <button type="button" onClick={exportBanquets} className="text-xs font-bold bg-purple-700 text-white px-3 py-1.5 rounded-lg"><i className="fa-solid fa-file-csv"></i> Excel</button>
 </div>
 <div className="grid grid-cols-3 gap-2 text-center">
-<div className="bg-white border border-slate-200 rounded-lg p-2"><p className="text-[10px] text-slate-500">Banquet</p><p className="text-sm font-bold">{bqTotals.n}</p></div>
-<div className="bg-white border border-slate-200 rounded-lg p-2"><p className="text-[10px] text-slate-500">අමුත්තන්</p><p className="text-sm font-bold">{bqTotals.guests}</p></div>
+<div className="bg-white border border-slate-200 rounded-lg p-2"><p className="text-[10px] text-slate-500">Banquet ({bqTotals.n}) • Guests</p><p className="text-xs font-bold">{bqTotals.guests}</p></div>
 <div className="bg-white border border-slate-200 rounded-lg p-2"><p className="text-[10px] text-slate-500">Price මුළු</p><p className="text-xs font-bold text-emerald-700">{bqTotals.total.toLocaleString()}</p></div>
-<div className="bg-sky-50 border border-sky-200 rounded-lg p-2"><p className="text-[10px] text-sky-700">Bank Advance මුළු</p><p className="text-xs font-bold text-sky-800">{bqTotals.bank.toLocaleString()}</p></div>
-<div className="bg-amber-50 border border-amber-200 rounded-lg p-2"><p className="text-[10px] text-amber-700">Cash Advance මුළු</p><p className="text-xs font-bold text-amber-800">{bqTotals.cash.toLocaleString()}</p></div>
-<div className="bg-white border border-slate-200 rounded-lg p-2"><p className="text-[10px] text-slate-500">ඉතිරි (Full Paid නොවූ)</p><p className="text-xs font-bold text-rose-700">{bqTotals.bal.toLocaleString()}</p></div>
+<div className="bg-white border border-slate-200 rounded-lg p-2"><p className="text-[10px] text-slate-500">ඉතිරි මුළු</p><p className="text-xs font-bold text-rose-700">{bqTotals.bal.toLocaleString()}</p></div>
+<div className="bg-amber-50 border border-amber-200 rounded-lg p-2"><p className="text-[10px] text-amber-700">Cash Advance</p><p className="text-xs font-bold text-amber-800">{bqTotals.cashAdv.toLocaleString()}</p></div>
+<div className="bg-sky-50 border border-sky-200 rounded-lg p-2"><p className="text-[10px] text-sky-700">Bank Advance</p><p className="text-xs font-bold text-sky-800">{bqTotals.bankAdv.toLocaleString()}</p></div>
+<div className="bg-purple-50 border border-purple-200 rounded-lg p-2"><p className="text-[10px] text-purple-700">Cash Full Paid</p><p className="text-xs font-bold text-purple-800">{bqTotals.cashFull.toLocaleString()}</p></div>
+</div>
+<div className="bg-indigo-50 border border-indigo-200 rounded-lg px-3 py-1.5 flex justify-between items-center text-xs">
+<span className="font-semibold text-indigo-900">Bank Full Paid මුළු:</span>
+<b className="text-indigo-900">Rs. {bqTotals.bankFull.toLocaleString()}</b>
 </div>
 {bqMonthList.length === 0 ? <div className="bg-white p-6 rounded-xl border text-center text-xs text-slate-500">මෙම මාසය සඳහා Banquet නැහැ.</div> : bqMonthList.map(b => renderBanquet(b, b.date < today))}
 </div>
@@ -2158,7 +2494,7 @@ return (
 <input type="month" value={aptMonth} onChange={e => setAptMonth(e.target.value)} className="text-xs font-bold border border-slate-300 rounded-lg px-2.5 py-1.5" />
 <button type="button" onClick={exportApts} className="text-xs font-bold bg-cyan-700 text-white px-3 py-1.5 rounded-lg"><i className="fa-solid fa-file-csv"></i> Excel</button>
 </div>
-<p className="text-[11px] text-slate-500">මෙහි මුදල් Main Cash / Bookings වලට ඇතුළත් නැහැ. Apartment දෙක වෙන වෙනම ගණන් ගනී.</p>
+<p className="text-[11px] text-slate-500">Apartment ගෙවීම් (Cash, Bank, Already Paid $) මෙම Apartment tab එකේ පමණක් පෙන්වයි — Bookings tab හෝ Cash tab සමඟ සම්බන්ධ නැත.</p>
 <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-1.5">
 <h3 className="text-xs font-bold text-slate-600 uppercase">📅 {formatMonthLabel(am)} දින පිළිවෙලට (1 – {aptDays.length})</h3>
 {aptDays.map(d => (
@@ -2186,10 +2522,12 @@ return (
 <div key={name} className="border border-cyan-200 rounded-xl p-3 space-y-2.5 bg-cyan-50/40">
 <h3 className="text-sm font-bold text-cyan-900">🏢 {name} <span className="text-xs font-normal text-slate-500">• {formatMonthLabel(aptMonth)} • Bookings {s.n}</span></h3>
 <div className="grid grid-cols-2 gap-2">
-<div className="bg-white border border-slate-200 rounded-lg p-2 text-center"><p className="text-[10px] text-slate-500">මුළු</p><p className="text-xs font-bold text-slate-800">Rs. {s.total.toLocaleString()}</p></div>
-<div className="bg-white border border-slate-200 rounded-lg p-2 text-center"><p className="text-[10px] text-slate-500">Advance</p><p className="text-xs font-bold text-sky-700">Rs. {s.adv.toLocaleString()}</p></div>
-<div className="bg-white border border-slate-200 rounded-lg p-2 text-center"><p className="text-[10px] text-slate-500">පැමිණි</p><p className="text-xs font-bold text-emerald-700">Rs. {s.arr.toLocaleString()}</p></div>
-<div className="bg-white border border-slate-200 rounded-lg p-2 text-center"><p className="text-[10px] text-slate-500">නොපැමිණි</p><p className="text-xs font-bold text-rose-700">Rs. {s.not.toLocaleString()}</p></div>
+<div className="bg-emerald-50 border border-emerald-200 rounded-lg p-2 text-center"><p className="text-[10px] font-semibold text-emerald-800">Cash Apartment</p><p className="text-xs font-bold text-emerald-900">Rs. {s.cashApt.toLocaleString()}</p></div>
+<div className="bg-sky-50 border border-sky-200 rounded-lg p-2 text-center"><p className="text-[10px] font-semibold text-sky-800">Bank Apartment</p><p className="text-xs font-bold text-sky-900">Rs. {s.bankApt.toLocaleString()}</p></div>
+<div className="bg-amber-50 border border-amber-200 rounded-lg p-2 text-center"><p className="text-[10px] font-semibold text-amber-800">Already Paid (USD)</p><p className="text-xs font-bold text-amber-900">$ {s.alreadyPaidUsd.toLocaleString()}</p></div>
+<div className="bg-white border border-slate-200 rounded-lg p-2 text-center"><p className="text-[10px] text-slate-500">මුළු Price (Rs.) / නොගෙවූ</p><p className="text-xs font-bold text-slate-800">Rs. {s.total.toLocaleString()} <span className="text-[10px] text-rose-700 font-semibold">({s.unpaidRs.toLocaleString()})</span></p></div>
+<div className="bg-white border border-slate-200 rounded-lg p-2 text-center"><p className="text-[10px] text-slate-500">පැමිණි (Rs.)</p><p className="text-xs font-bold text-emerald-700">Rs. {s.arr.toLocaleString()}</p></div>
+<div className="bg-white border border-slate-200 rounded-lg p-2 text-center"><p className="text-[10px] text-slate-500">නොපැමිණි (Rs.)</p><p className="text-xs font-bold text-rose-700">Rs. {s.not.toLocaleString()}</p></div>
 </div>
 {s.list.length === 0 ? <p className="text-xs text-slate-500 text-center py-3">මෙම මාසය සඳහා Bookings නැහැ.</p> : <div className="space-y-2.5">{s.list.map(renderAptCard)}</div>}
 </div>); })}
@@ -2360,7 +2698,7 @@ rd.readAsText(f);
 {editingBanquet && isAdmin && (
 <Modal>
 <h3 className="text-sm font-bold border-b pb-2 mb-3">Banquet Edit කරන්න</h3>
-<BanquetForm f={editingBanquet} set={setEditingBanquet} onSubmit={(e) => { e.preventDefault(); saveBanquet(editingBanquet, false); }} onCancel={() => setEditingBanquet(null)} submitLabel="Save Changes" />
+<BanquetForm f={editingBanquet} set={setEditingBanquet} isNew={false} onSubmit={(e) => { e.preventDefault(); saveBanquet(editingBanquet, false); }} onCancel={() => setEditingBanquet(null)} submitLabel="Save Changes" />
 </Modal>
 )}
 <nav className="fixed bottom-0 left-0 right-0 max-w-md mx-auto bg-white border-t border-slate-200 flex overflow-x-auto py-2 z-20 shadow-lg">
